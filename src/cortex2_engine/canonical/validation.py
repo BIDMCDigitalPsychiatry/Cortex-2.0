@@ -143,7 +143,7 @@ def _check_timestamps(
         return
 
     reconstructed = (
-        dt.astype("int64")
+        dt.dt.as_unit("ns").astype("int64")
         // 1_000_000
     )
 
