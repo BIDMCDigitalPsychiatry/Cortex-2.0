@@ -133,6 +133,7 @@ def test_fixed_seed_prevents_transitive_chaining():
         build_place_candidates(
             episodes,
             compatibility_multiplier=1.0,
+            min_place_distance_m=0.0,
         )
     )
 
@@ -192,6 +193,7 @@ def test_multiplier_controls_compatibility():
         build_place_candidates(
             episodes,
             compatibility_multiplier=1.0,
+            min_place_distance_m=0.0,
         )
     )
 
@@ -199,6 +201,7 @@ def test_multiplier_controls_compatibility():
         build_place_candidates(
             episodes,
             compatibility_multiplier=2.0,
+            min_place_distance_m=0.0,
         )
     )
 
@@ -270,4 +273,94 @@ def test_missing_column_raises():
     ):
         build_place_candidates(
             episodes
+        )
+
+
+def test_minimum_place_distance_prevents_fragmentation():
+
+    episodes = pd.DataFrame([
+        _segment(
+            0, lat=0.0,
+            anchor_accuracy=1.5, spread=0.0,
+        ),
+        _segment(
+            1000, lat=0.00027,
+            anchor_accuracy=1.5, spread=0.0,
+        ),
+    ])
+
+    _, original = build_place_candidates(
+        episodes,
+        min_place_distance_m=0.0,
+    )
+
+    _, revised = build_place_candidates(episodes)
+
+    assert len(original) == 2
+    assert len(revised) == 1
+
+
+def test_50m_rule_prevents_transitive_chaining():
+
+    # A-B ~40 m, B-C ~40 m, A-C ~80 m.
+
+    episodes = pd.DataFrame([
+        _segment(
+            0, lat=0.0, duration=3000,
+            anchor_accuracy=1.5, spread=0.0,
+        ),
+        _segment(
+            3000, lat=0.00036, duration=2000,
+            anchor_accuracy=1.5, spread=0.0,
+        ),
+        _segment(
+            5000, lat=0.00072, duration=1000,
+            anchor_accuracy=1.5, spread=0.0,
+        ),
+    ])
+
+    assignments, places = build_place_candidates(
+        episodes
+    )
+
+    assert len(places) == 2
+
+    assert assignments[
+        "place_candidate_id"
+    ].tolist() == [0, 0, 1]
+
+
+def test_uncertainty_support_can_exceed_50m():
+
+    # ~80 m separation, combined support = 100 m.
+
+    episodes = pd.DataFrame([
+        _segment(
+            0, lat=0.0,
+            anchor_accuracy=50.0, spread=0.0,
+        ),
+        _segment(
+            1000, lat=0.00072,
+            anchor_accuracy=50.0, spread=0.0,
+        ),
+    ])
+
+    _, places = build_place_candidates(episodes)
+
+    assert len(places) == 1
+
+
+@pytest.mark.parametrize(
+    "distance", [-1.0, float("nan"), float("inf")]
+)
+def test_invalid_minimum_place_distance(distance):
+
+    episodes = pd.DataFrame([
+        _segment(0, lat=0.0),
+    ])
+
+    with pytest.raises(ValueError):
+        build_place_candidates(
+            episodes,
+            min_place_distance_m=distance,
         )
