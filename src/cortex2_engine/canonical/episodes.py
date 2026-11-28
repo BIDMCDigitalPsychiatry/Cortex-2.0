@@ -98,12 +98,12 @@ def build_episodes_from_windows(
     out["end_utc"] = end
 
     out["start_ms"] = (
-        start.astype("int64")
+        start.dt.as_unit("ns").astype("int64")
         // 1_000_000
     ).astype("int64")
 
     out["end_ms"] = (
-        end.astype("int64")
+        end.dt.as_unit("ns").astype("int64")
         // 1_000_000
     ).astype("int64")
 

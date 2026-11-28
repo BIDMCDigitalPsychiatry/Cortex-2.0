@@ -20,8 +20,11 @@ For microsegment i:
 Two microsegments are compatible when:
 
     distance(seed, segment)
-        <= compatibility_multiplier
-           * (support_radius_seed + support_radius_segment)
+        <= max(
+            min_place_distance_m,
+            compatibility_multiplier
+            * (support_radius_seed + support_radius_segment)
+        )
 
 The seed remains fixed after cluster creation. Therefore membership cannot
 propagate through transitive pairwise chaining.
@@ -112,6 +115,7 @@ def build_place_candidates(
     episodes: pd.DataFrame,
     *,
     compatibility_multiplier: float = 1.0,
+    min_place_distance_m: float = 50.0,
 ) -> tuple[
     pd.DataFrame,
     pd.DataFrame,
@@ -130,6 +134,12 @@ def build_place_candidates(
         geometrically overlap under the Cortex 2.0 support-radius definition.
 
         This is a model parameter, not a universal DQ threshold.
+
+    min_place_distance_m
+        Minimum anchor-to-seed spatial compatibility distance.
+        Defaults to 50 meters to reduce fragmentation of physical
+        places when reported GPS uncertainty is very small.
+        Set to zero to reproduce the original compatibility rule.
 
     Returns
     -------
@@ -151,6 +161,14 @@ def build_place_candidates(
             "compatibility_multiplier must be > 0"
         )
 
+
+    if (
+        not np.isfinite(min_place_distance_m)
+        or min_place_distance_m < 0
+    ):
+        raise ValueError(
+            "min_place_distance_m must be finite and nonnegative"
+        )
 
     required = {
         "episode_start_ms",
@@ -440,9 +458,9 @@ def build_place_candidates(
         )
 
 
-        denominator = (
-            seed_radius
-            + radius
+        denominator = np.maximum(
+            seed_radius + radius,
+            min_place_distance_m / compatibility_multiplier,
         )
 
 
