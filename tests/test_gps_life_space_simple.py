@@ -16,7 +16,12 @@ USER_BAD = 'U0010007464'
 USERS_FIRST_10 = ['U0010007464', 'U0014599842', 'U0015175710', 'U0069924528', 'U0089491651', 'U0133360788', 'U0151129791', 'U0155183941', 'U0188390646', 'U0203726787']
 GPS_PATH = Path('/Users/henryrenninger/dropbox_ali/Digital Clinic/passive/gps')
 output_directory = Path('/Users/henryrenninger/BIDMC/Cortex/Life Space Smoke Test/Plots')
-
+unique_ids = {
+    f.stem.split("_")[1] 
+    for f in GPS_PATH.glob("gps_*_*.csv") 
+    if f.is_file()
+}
+print(sorted(unique_ids))
 
 def load_user_gps(user, gps_path):
     files = list(gps_path.glob(f'gps_{user}_*.csv'))
@@ -52,7 +57,7 @@ def plot_life_space(points, hull, area):
     #plt.show()
 
 # Run on the first 10 users and save plots
-for user in USERS_FIRST_10:
+for user in unique_ids:
     gps = load_user_gps(user, GPS_PATH)
     area, hull = build_life_space_polygon(gps)
     points = gps.dropna(subset=['representative_latitude', 'representative_longitude'])
@@ -69,11 +74,5 @@ for user in USERS_FIRST_10:
 # points = gps.dropna(subset=['representative_latitude', 'representative_longitude'])
 # plot_life_space(points, hull, area)
 
-
-# unique_ids = {
-#     f.stem.split("_")[1] 
-#     for f in GPS_PATH.glob("gps_*_*.csv") 
-#     if f.is_file()
-# }
 
 # print(sorted(unique_ids))
