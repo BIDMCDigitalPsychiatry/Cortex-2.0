@@ -212,7 +212,14 @@ def build_life_space_polygon(places):
     lats = pd.to_numeric(places["representative_latitude"], errors="coerce")
     lons = pd.to_numeric(places["representative_longitude"], errors="coerce")
 
-    # NEED TO ADD A THRESHOLD FOR MINIMUM NUMBER OF PLACES
+    # Drop rows with missing coordinates so NaNs don't poison the centroid or the hull
+    valid = lats.notna() & lons.notna()
+    lats, lons = lats[valid], lons[valid]
+
+    # A polygon needs at least 3 distinct locations; otherwise there is no area to measure
+    n_distinct = len(np.unique(np.column_stack((lats, lons)), axis=0))
+    if n_distinct < 3:
+        return 0.0, np.empty((0, 2))
 
     # Compute centorid of the places
     lat_0, lon_0 = compute_geographic_centroid(lats, lons)
@@ -223,7 +230,9 @@ def build_life_space_polygon(places):
     # Compute the convex hull of the points
     hull = convex_hull(x, y)
 
-    # CHECK IF HULL IS EMPTY OR HAS LESS THAN 3 POINTS, RETURN EMPTY POLYGON
+    # Distinct points can still be collinear, which leaves fewer than 3 hull vertices
+    if len(hull) < 3:
+        return 0.0, np.empty((0, 2))
 
     # Compute the area of the convex hull
     area = shoelace_area(hull)
