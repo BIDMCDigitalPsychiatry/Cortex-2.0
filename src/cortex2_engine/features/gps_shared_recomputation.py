@@ -83,11 +83,23 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
     results = {
         "trip_count": np.nan, "path_length_m": np.nan,
         "displacement_m": np.nan, "endpoint_displacement_m": np.nan,
-        "raw_path_length_m": np.nan,
+        "raw_path_length_m": np.nan, "observed_smoothed_path_length_m": np.nan, "imputed_path_length_m": np.nan,
         "home_time_ms": np.nan, "home_status": "insufficient_observability",
         "supported_duration_ms": 0.0, "observed_supported_duration_ms": 0.0,
         "imputed_supported_duration_ms": 0.0,
     }
+    # Distance completeness diagnostics.
+    results.update(
+        observed_partial_path_length_m=np.nan,
+        n_trips_smoothed=0,
+        n_trips_failed_smoothing=0,
+        observed_distance_complete=False,
+    )
+    results.update(
+        observed_trip_count=0,
+        partially_observed_trip_count=0,
+        unsupported_transition_count=0,
+    )
     if edges.empty:
         return results
     spatial_all = add_gps_spatial_semantics(edges.copy())
@@ -120,13 +132,117 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
     trips = build_observed_trips(trajectory, visits, places)
     trips = annotate_trip_imputation_provenance(trips, edges)
     results["trip_count"] = int(len(trips))
+    results["observed_trip_count"] = int(
+        trips.trip_observation_status.eq("observed_trip").sum()
+    )
+    results["partially_observed_trip_count"] = int(
+        trips.trip_observation_status.eq("partially_observed_trip").sum()
+    )
+    results["unsupported_transition_count"] = int(
+        trips.trip_observation_status.eq("unsupported_transition").sum()
+    )
     results["trip_count_imputed"] = int((trips.trip_provenance == "imputed").sum())
     if len(trips):
+        # CORTEX2_SEPARATED_DISTANCE_V1
+        # Smooth measured GPS only. Synthetic locations must not
+        # be passed to Kalman/RTS as measured GPS observations.
+        observed_edges = trajectory.loc[
+            ~trajectory.involves_imputation.fillna(False)
+        ].copy()
+
         trips = add_smoothed_trip_path_distances(
-            trajectory, trips,
-            acceleration_noise_density_m_s1p5=acceleration_noise_density_m_s1p5)
+            observed_edges,
+            trips,
+            acceleration_noise_density_m_s1p5=
+                acceleration_noise_density_m_s1p5,
+        )
+
+        observed_parts = []
+        imputed_parts = []
+
+        for tr in trips.itertuples(index=False):
+            within = trajectory.loc[
+                (trajectory.start_ms >= tr.trip_start_ms)
+                & (trajectory.end_ms <= tr.trip_end_ms)
+            ].copy()
+
+            plausible = (
+                within.supported.fillna(False).astype(bool)
+                & ~within.trajectory_status.eq("implausible_speed")
+            )
+            synthetic = (
+                within.involves_imputation.fillna(False).astype(bool)
+            )
+
+            real_edges = within.loc[plausible & ~synthetic]
+            imputed_edges = within.loc[synthetic]
+            valid_imputed_edges = within.loc[plausible & synthetic]
+
+            observed_m = float(
+                getattr(tr, "path_distance_smooth_obs_m", np.nan)
+            )
+
+            # Zero observed distance is valid for a synthetic-only trip.
+            # Otherwise preserve NaN when observed distance is unavailable.
+            if real_edges.empty and not imputed_edges.empty:
+                observed_m = 0.0
+
+            if imputed_edges.empty:
+                imputed_m = 0.0
+            elif len(valid_imputed_edges) != len(imputed_edges):
+                imputed_m = np.nan
+            else:
+                imputed_m = float(
+                    pd.to_numeric(
+                        valid_imputed_edges.distance_m,
+                        errors="coerce",
+                    ).sum(min_count=len(valid_imputed_edges))
+                )
+
+            observed_parts.append(observed_m)
+            imputed_parts.append(imputed_m)
+
+        trips["path_distance_observed_smooth_m"] = observed_parts
+        trips["path_distance_imputed_m"] = imputed_parts
+        trips["path_distance_combined_m"] = (
+            trips.path_distance_observed_smooth_m
+            + trips.path_distance_imputed_m
+        )
+
+        def strict_sum(values):
+            values = pd.to_numeric(values, errors="coerce")
+            if values.isna().any():
+                return np.nan
+            return float(values.sum())
+
+        observed_values = pd.to_numeric(
+            trips.path_distance_observed_smooth_m,
+            errors="coerce",
+        )
+
+        n_smoothed = int(observed_values.notna().sum())
+        n_failed = int(observed_values.isna().sum())
+
+        results["n_trips_smoothed"] = n_smoothed
+        results["n_trips_failed_smoothing"] = n_failed
+        results["observed_distance_complete"] = (n_failed == 0)
+
+        # Partial distance: sum valid estimates without replacing
+        # failed estimates with zero.
+        results["observed_partial_path_length_m"] = (
+            float(observed_values.sum())
+            if n_smoothed > 0 else np.nan
+        )
+
+        # Preserve the original strict output.
+        results["observed_smoothed_path_length_m"] = strict_sum(
+            trips.path_distance_observed_smooth_m
+        )
+        results["imputed_path_length_m"] = strict_sum(
+            trips.path_distance_imputed_m
+        )
         for out, col in (
-            ("path_length_m", "path_distance_smooth_obs_m"),
+            ("path_length_m", "path_distance_combined_m"),
             ("displacement_m", "place_displacement_obs_m"),
             ("endpoint_displacement_m", "endpoint_displacement_obs_m"),
             ("raw_path_length_m", "path_distance_raw_obs_m"),
@@ -134,9 +250,13 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
             if col not in trips.columns:
                 raise ValueError(f"Trip estimator missing column {col}")
             results[out] = float(trips[col].sum(min_count=1))
+            if out == "path_length_m" and trips[col].isna().any():
+                results[out] = np.nan
     else:
+        results["observed_partial_path_length_m"] = 0.0
+        results["observed_distance_complete"] = True
         # No trips can be a valid zero; avoid zero on unsupported windows.
-        results.update(path_length_m=0.0, displacement_m=0.0,
+        results.update(observed_smoothed_path_length_m=0.0, imputed_path_length_m=0.0, path_length_m=0.0, displacement_m=0.0,
                        endpoint_displacement_m=0.0, raw_path_length_m=0.0)
     home = calculate_home_time(
         assignments, supported_duration_ms=results["supported_duration_ms"],
@@ -169,7 +289,7 @@ def audit_completed_timeline(timeline, max_gap_ms=60_000, *,
 
 def pool_completed_mobility_features(estimates, completion):
     """Summarize the M complete timelines. No confidence-interval claim."""
-    names = ("trip_count", "path_length_m", "displacement_m", "endpoint_displacement_m", "raw_path_length_m", "home_time_ms")
+    names = ("trip_count", "path_length_m", "observed_smoothed_path_length_m", "imputed_path_length_m", "displacement_m", "endpoint_displacement_m", "raw_path_length_m", "home_time_ms")
     if estimates.empty or completion.empty or len(estimates) != len(completion):
         raise ValueError("Empty or misaligned imputation results")
     if not estimates.imputation.equals(completion.imputation):
