@@ -481,8 +481,10 @@ def to_cortex_raw(
 
     # Cortex raw GPS expects milliseconds.
     result["timestamp"] = (
-        result["timestamp"]
-        .astype("int64")
+        pd.to_datetime(result["timestamp"], utc=True)
+        .astype("int64") // 1_000
+        if pd.to_datetime(result["timestamp"], utc=True).dtype.unit == "us"
+        else pd.to_datetime(result["timestamp"], utc=True).astype("int64")
         // 1_000_000
     )
 
