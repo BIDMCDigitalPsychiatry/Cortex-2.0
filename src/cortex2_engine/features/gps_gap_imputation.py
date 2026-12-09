@@ -569,6 +569,50 @@ def _bridge_matched_route(left, right, route, cfg):
 
 
 
+
+def _candidate_bridge_plausible(left, right, piece):
+    """Check reconstructed path against existing GPS speed limit."""
+    # CORTEX2_BRIDGE_PLAUSIBILITY_V1
+    from cortex2_engine.features.gps_shared_recomputation import GPSQCConfig
+
+    if piece is None or piece.empty:
+        return False
+
+    import numpy as np
+
+    dt_hours = (
+        float(right.timestamp) - float(left.timestamp)
+    ) / 3600000.0
+
+    if dt_hours <= 0:
+        return False
+
+    lat = np.r_[
+        float(left.latitude),
+        piece.latitude.to_numpy(dtype=float),
+        float(right.latitude),
+    ]
+    lon = np.r_[
+        float(left.longitude),
+        piece.longitude.to_numpy(dtype=float),
+        float(right.longitude),
+    ]
+
+    path_m = float(np.sum(_haversine(
+        lat[:-1], lon[:-1],
+        lat[1:], lon[1:],
+    )))
+
+    max_speed_kmh = 200.0  # Ground-travel reconstruction limit
+
+    return (
+        np.isfinite(path_m)
+        and np.isfinite(max_speed_kmh)
+        and max_speed_kmh > 0
+        and path_m / 1000.0 <= max_speed_kmh * dt_hours
+    )
+
+
 def impute_timelines(
     fixes,
     donors,
@@ -667,7 +711,7 @@ def impute_timelines(
                 proposed = _bridge_matched_route(
                     left, right, route, cfg
                 )
-                if proposed is not None:
+                if _candidate_bridge_plausible(left, right, proposed):
                     piece = proposed
                     chosen = donor_index
                     kind = "geographic_trip"
@@ -678,7 +722,7 @@ def impute_timelines(
                 for candidate_idx in rng.permutation(len(candidate_pairs)):
                     candidate_kind, candidate_index, donor = candidate_pairs[int(candidate_idx)]
                     candidate_piece = _bridge(left, right, donor, cfg)
-                    if candidate_piece is not None:
+                    if _candidate_bridge_plausible(left, right, candidate_piece):
                         kind = candidate_kind
                         chosen = candidate_index
                         piece = candidate_piece
