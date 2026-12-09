@@ -66,19 +66,37 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
                        compatibility_multiplier=1.0,
                        min_endpoint_dwell_ms=600_000,
                        acceleration_noise_density_m_s1p5=1.0,
-                       home_config=None, qc_config=None):
+                       home_config=None, qc_config=None, return_intermediates=False):
     """Recompute mobility in one window using the same Cortex place substrate.
 
     For home inference, fixes must span enough reference nights; otherwise
     home_time_ms remains missing. Never infer home from a single day's mode.
     """
+
+    intermediates = {
+        name: pd.DataFrame()
+        for name in (
+            "fixes", "intervals", "trajectory", "episodes",
+            "assignments", "places", "visits", "trips"
+        )
+    }
+
+    def _deliver():
+        if return_intermediates:
+            return results, intermediates
+        return results
+
     # Shared QC is applied to both observed and completed timelines.
     qc = qc_config or GPSQCConfig(max_gap_ms=max_gap_ms)
     fixes = clean_gps_fixes(fixes, qc)
+    if return_intermediates:
+        intermediates["fixes"] = fixes.copy()
     edges = build_gps_intervals(
         fixes, window_start_ms=int(start_ms), window_end_ms=int(end_ms),
         max_gap_ms=int(max_gap_ms),
     )
+    if return_intermediates:
+        intermediates["intervals"] = edges.copy()
     edges = annotate_interval_provenance(edges, fixes)
     results = {
         "trip_count": np.nan, "path_length_m": np.nan,
@@ -101,10 +119,12 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
         unsupported_transition_count=0,
     )
     if edges.empty:
-        return results
+        return _deliver()
     spatial_all = add_gps_spatial_semantics(edges.copy())
     trajectory = add_gps_trajectory_plausibility(
         spatial_all, max_plausible_speed_kmh=qc.max_speed_kmh)
+    if return_intermediates:
+        intermediates["trajectory"] = trajectory.copy()
     good = (trajectory.supported.fillna(False).astype(bool)
             & ~trajectory.trajectory_status.eq("implausible_speed"))
     # Do not confuse GPS time support with physically plausible edges.
@@ -117,19 +137,28 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
         results["observed_supported_duration_ms"] +
         results["imputed_supported_duration_ms"])
     if not good.any():
-        return results
+        return _deliver()
     # Location microsegments use only temporally supported and
     # trajectory-plausible edges.
     episodes = build_anchor_compatible_location_episodes(
         spatial_all.loc[good].copy())
+    if return_intermediates:
+        intermediates["episodes"] = episodes.copy()
     if episodes.empty:
-        return results
+        return _deliver()
     assignments, places = build_place_candidates(
         episodes, compatibility_multiplier=compatibility_multiplier)
+    if return_intermediates:
+        intermediates["assignments"] = assignments.copy()
+        intermediates["places"] = places.copy()
     if assignments.empty or places.empty:
-        return results
+        return _deliver()
     visits = build_place_visits(assignments, min_endpoint_dwell_ms=min_endpoint_dwell_ms)
+    if return_intermediates:
+        intermediates["visits"] = visits.copy()
     trips = build_observed_trips(trajectory, visits, places)
+    if return_intermediates:
+        intermediates["trips"] = trips.copy()
     trips = annotate_trip_imputation_provenance(trips, edges)
     results["trip_count"] = int(len(trips))
     results["observed_trip_count"] = int(
@@ -156,6 +185,8 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
             acceleration_noise_density_m_s1p5=
                 acceleration_noise_density_m_s1p5,
         )
+        if return_intermediates:
+            intermediates["trips"] = trips.copy()
 
         observed_parts = []
         imputed_parts = []
@@ -262,7 +293,7 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
         assignments, supported_duration_ms=results["supported_duration_ms"],
         start_ms=start_ms, end_ms=end_ms, config=home_config or HomeConfig())
     results.update(home)
-    return results
+    return _deliver()
 
 
 def audit_completed_timeline(timeline, max_gap_ms=60_000, *,
