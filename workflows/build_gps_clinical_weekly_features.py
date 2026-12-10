@@ -235,7 +235,6 @@ print(
 
 daily_feature_rows = []
 shared_weekly_rows = []
-window_visit_rows = []
 
 
 for participant_id in sorted(
@@ -725,6 +724,20 @@ for participant_id in sorted(
             and not window_places.empty
             else np.nan
         )
+        if shared_window.empty:
+            pooled_n_significant_places = np.nan
+            pooled_n_significant_transitions = np.nan
+        else:
+            shared_visits = build_place_visits(
+                shared_window,
+                min_endpoint_dwell_ms=MIN_ENDPOINT_DWELL_MS,
+            )
+            pooled_n_significant_places = n_significant_places(
+                shared_visits
+            )
+            pooled_n_significant_transitions = n_significant_transitions(
+                shared_visits
+            )
 
         shared_weekly_rows.append({
             "clinical_window_id": window_id,
@@ -734,10 +747,14 @@ for participant_id in sorted(
                 pooled_away["away_location_entropy_nats"],
             "pooled_home_stationary_fraction":
                 pooled_away["home_stationary_fraction"],
-            "pooled_max_place_diameter_m":
+            "pooled_geographic_diameter_m":
                 pooled_diameter_m,
             "pooled_max_distance_from_home_m":
                 pooled_max_distance_from_home_m,
+            "pooled_n_significant_places":
+                pooled_n_significant_places,
+            "pooled_n_significant_transitions":
+                pooled_n_significant_transitions,
             "pooled_away_place_count":
                 pooled_away["away_place_count"],
             "pooled_away_effective_number_places":
@@ -787,14 +804,6 @@ for participant_id in sorted(
             if d in day_edges and not day_edges[d].empty
         ]
 
-        # CORTEX2_WINDOW_VISIT_STRUCTURE_V1
-        window_visit_row = {
-            "clinical_window_id": window_id,
-            "window_n_significant_places": np.nan,
-            "window_n_significant_transitions": np.nan,
-        }
-        window_visit_rows.append(window_visit_row)
-
         if edge_frames and not assignments.empty and not places.empty:
             window_edges = pd.concat(
                 edge_frames, ignore_index=True
@@ -812,14 +821,6 @@ for participant_id in sorted(
             visits = build_place_visits(
                 assignments,
                 min_endpoint_dwell_ms=MIN_ENDPOINT_DWELL_MS,
-            )
-
-            window_visit_row["window_n_significant_places"] = (
-                n_significant_places(visits)
-            )
-            
-            window_visit_row["window_n_significant_transitions"] = (
-                n_significant_transitions(visits)
             )
 
             trips = build_observed_trips(
@@ -1251,13 +1252,6 @@ weekly = (
 
 weekly = weekly.merge(
     pd.DataFrame(shared_weekly_rows),
-    on="clinical_window_id",
-    how="left",
-    validate="one_to_one",
-)
-
-weekly = weekly.merge(
-    pd.DataFrame(window_visit_rows),
     on="clinical_window_id",
     how="left",
     validate="one_to_one",
