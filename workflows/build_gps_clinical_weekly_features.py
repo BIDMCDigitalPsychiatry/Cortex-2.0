@@ -70,6 +70,13 @@ from cortex2_engine.features.gps_trip_features import (
     add_smoothed_trip_path_distances,
 )
 
+from cortex2_engine.features.gps_significant_places import (
+    max_place_diameter_m,
+    max_distance_from_home_m,
+    n_significant_places,
+    n_significant_transitions,
+)
+
 # CORTEX2_OBSERVED_TRIPS_V1
 MIN_ENDPOINT_DWELL_MS = 600_000
 TRIP_ACCELERATION_NOISE = 1.0
@@ -228,6 +235,7 @@ print(
 
 daily_feature_rows = []
 shared_weekly_rows = []
+window_visit_rows = []
 
 
 for participant_id in sorted(
@@ -686,6 +694,37 @@ for participant_id in sorted(
             ],
             home_status=shared_home["home_status"],
         )
+        
+        # CORTEX2_PLACE_EXTENT_V1
+        window_place_ids = pd.to_numeric(
+            shared_window["place_candidate_id"],
+            errors="coerce",
+        ).dropna().unique()
+
+        window_places = shared_places.loc[
+            pd.to_numeric(
+                shared_places["place_candidate_id"],
+                errors="coerce"
+            ).isin(window_place_ids)
+        ]
+        pooled_diameter_m = max_place_diameter_m(
+            window_places
+        )
+        home_row = shared_places.loc[
+            pd.to_numeric(
+                shared_places["place_candidate_id"],
+                errors="coerce"
+            ).eq(shared_home["home_place_candidate_id"])
+        ]
+        pooled_max_distance_from_home_m = (
+            max_distance_from_home_m(
+                pd.concat([window_places, home_row]),
+                shared_home["home_place_candidate_id"]
+            )
+            if shared_home["home_status"] == "observed_or_reconstructed"
+            and not window_places.empty
+            else np.nan
+        )
 
         shared_weekly_rows.append({
             "clinical_window_id": window_id,
@@ -695,6 +734,10 @@ for participant_id in sorted(
                 pooled_away["away_location_entropy_nats"],
             "pooled_home_stationary_fraction":
                 pooled_away["home_stationary_fraction"],
+            "pooled_max_place_diameter_m":
+                pooled_diameter_m,
+            "pooled_max_distance_from_home_m":
+                pooled_max_distance_from_home_m,
             "pooled_away_place_count":
                 pooled_away["away_place_count"],
             "pooled_away_effective_number_places":
@@ -744,6 +787,14 @@ for participant_id in sorted(
             if d in day_edges and not day_edges[d].empty
         ]
 
+        # CORTEX2_WINDOW_VISIT_STRUCTURE_V1
+        window_visit_row = {
+            "clinical_window_id": window_id,
+            "window_n_significant_places": np.nan,
+            "window_n_significant_transitions": np.nan,
+        }
+        window_visit_rows.append(window_visit_row)
+
         if edge_frames and not assignments.empty and not places.empty:
             window_edges = pd.concat(
                 edge_frames, ignore_index=True
@@ -761,6 +812,14 @@ for participant_id in sorted(
             visits = build_place_visits(
                 assignments,
                 min_endpoint_dwell_ms=MIN_ENDPOINT_DWELL_MS,
+            )
+
+            window_visit_row["window_n_significant_places"] = (
+                n_significant_places(visits)
+            )
+            
+            window_visit_row["window_n_significant_transitions"] = (
+                n_significant_transitions(visits)
             )
 
             trips = build_observed_trips(
@@ -1192,6 +1251,13 @@ weekly = (
 
 weekly = weekly.merge(
     pd.DataFrame(shared_weekly_rows),
+    on="clinical_window_id",
+    how="left",
+    validate="one_to_one",
+)
+
+weekly = weekly.merge(
+    pd.DataFrame(window_visit_rows),
     on="clinical_window_id",
     how="left",
     validate="one_to_one",
