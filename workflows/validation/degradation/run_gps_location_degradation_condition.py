@@ -2,7 +2,7 @@
 
 Example
 -------
-python workflows/run_gps_location_degradation_condition.py \
+python workflows/validation/degradation/run_gps_location_degradation_condition.py \
     --coverage 0.75 \
     --pattern distributed \
     --replicate 0

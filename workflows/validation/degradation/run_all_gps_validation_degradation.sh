@@ -47,7 +47,7 @@ for coverage in 0.90 0.75 0.50 0.25; do
       echo "replicate=$replicate"
       echo "============================================================"
 
-      python workflows/run_gps_validation_degradation_condition.py \
+      python workflows/validation/degradation/run_gps_validation_degradation_condition.py \
         --coverage "$coverage" \
         --pattern "$pattern" \
         --replicate "$replicate"

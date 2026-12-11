@@ -13,4 +13,4 @@ set -euo pipefail
 cd "/shared/Digital Clinic/Cortex 2.0"
 
 /home/akargara/envs/socialmedia/bin/python \
-  workflows/validate_manifest_equivalence.py
+  workflows/validation/validate_manifest_equivalence.py

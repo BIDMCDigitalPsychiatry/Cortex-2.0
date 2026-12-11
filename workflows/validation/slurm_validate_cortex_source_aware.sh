@@ -14,8 +14,8 @@ cd "/shared/Digital Clinic/Cortex 2.0"
 
 PYTHON="/home/akargara/envs/socialmedia/bin/python"
 
-$PYTHON workflows/validate_cortex_dq_5_source_aware.py \
+$PYTHON workflows/validation/validate_cortex_dq_5_source_aware.py \
   --stream gps
 
-$PYTHON workflows/validate_cortex_dq_5_source_aware.py \
+$PYTHON workflows/validation/validate_cortex_dq_5_source_aware.py \
   --stream accelerometer

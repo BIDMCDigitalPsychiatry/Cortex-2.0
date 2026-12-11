@@ -23,7 +23,7 @@ from cortex2_engine.features.gps_pipeline_qc import (
 )
 
 sys.path.insert(0, str(Path.cwd() / "workflows"))
-from run_gps_imputed_clinical_features import (
+from pipeline.run_gps_imputed_clinical_features import (
     RAW, REQUESTED, build_participant_donors,
 )
 

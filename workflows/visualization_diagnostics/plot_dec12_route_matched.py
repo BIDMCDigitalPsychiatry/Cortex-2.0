@@ -17,7 +17,7 @@ left, right = ctx["left"], ctx["right"]
 cfg = ImputationConfig()
 
 workflow = runpy.run_path(
-    "workflows/run_gps_imputed_clinical_features.py"
+    "workflows/pipeline/run_gps_imputed_clinical_features.py"
 )
 trip_donors, stay_donors, stats = (
     workflow["build_participant_donors"](ctx["clean"])

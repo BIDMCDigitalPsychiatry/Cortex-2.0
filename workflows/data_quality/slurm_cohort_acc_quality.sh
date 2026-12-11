@@ -14,5 +14,5 @@ cd "/shared/Digital Clinic/Cortex 2.0"
 
 PYTHON="/home/akargara/envs/socialmedia/bin/python"
 
-$PYTHON workflows/build_cohort_daily_quality.py \
+$PYTHON workflows/data_quality/build_cohort_daily_quality.py \
   --stream accelerometer

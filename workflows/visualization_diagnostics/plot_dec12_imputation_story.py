@@ -24,7 +24,7 @@ with redirect_stdout(StringIO()):
         "workflows/visualization_diagnostics/check_dec7_reverse_route.py"
     )
     wf = runpy.run_path(
-        "workflows/run_gps_imputed_clinical_features.py"
+        "workflows/pipeline/run_gps_imputed_clinical_features.py"
     )
 
 clean = ctx["clean"].copy()

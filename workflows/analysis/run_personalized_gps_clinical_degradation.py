@@ -171,7 +171,7 @@ OUT_DIR.mkdir(
 
 def load_frozen_stable_seed():
     path = Path(
-        "workflows/"
+        "workflows/validation/degradation/"
         "run_gps_location_degradation_condition.py"
     )
 

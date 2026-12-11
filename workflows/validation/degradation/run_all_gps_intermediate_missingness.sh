@@ -46,7 +46,7 @@ for coverage in 0.90 0.75 0.50 0.25; do
             echo "coverage=$coverage k=$n_runs replicate=$replicate"
             echo "============================================================"
 
-            python workflows/run_gps_intermediate_missingness_condition.py \
+            python workflows/validation/degradation/run_gps_intermediate_missingness_condition.py \
                 --coverage "$coverage" \
                 --n-runs "$n_runs" \
                 --replicate "$replicate"

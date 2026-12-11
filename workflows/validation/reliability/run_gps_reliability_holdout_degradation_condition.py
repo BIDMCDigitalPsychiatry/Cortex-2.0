@@ -11,7 +11,7 @@ The complete pipeline is rebuilt after masking RAW GPS points.
 
 Example
 -------
-python workflows/run_gps_validation_degradation_condition.py \
+python workflows/validation/degradation/run_gps_validation_degradation_condition.py \
     --coverage 0.75 \
     --pattern distributed \
     --replicate 0
@@ -69,17 +69,17 @@ ROOT = Path(
 
 RAW_PATH = (
     ROOT
-    / "gps_validation_raw_points.parquet"
+    / "gps_reliability_holdout_raw_points.parquet"
 )
 
 REFERENCE_PATH = (
     ROOT
-    / "gps_validation_reference_location_features.parquet"
+    / "gps_reliability_holdout_reference_location_features.parquet"
 )
 
 RUN_DIR = (
     ROOT
-    / "validation_degradation_runs"
+    / "reliability_holdout_degradation_runs"
 )
 
 RUN_DIR.mkdir(
@@ -188,7 +188,7 @@ OUT_PATH = (
 
 
 print("=" * 80)
-print("Cortex 2.0 HELD-OUT GPS DEGRADATION VALIDATION")
+print("Cortex 2.0 INDEPENDENT HOLDOUT GPS DEGRADATION VALIDATION")
 print("=" * 80)
 
 print(
@@ -337,7 +337,7 @@ for (
 
         seed = stable_seed(
             BASE_SEED,
-            "validation",
+            "reliability_holdout_validation",
             participant_id,
             date,
             coverage,
