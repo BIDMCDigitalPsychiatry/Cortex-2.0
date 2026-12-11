@@ -109,7 +109,7 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
         "imputed_path_length_m": np.nan, "home_time_ms": np.nan,
         "home_status": "insufficient_observability", "supported_duration_ms": 0.0,
         "observed_supported_duration_ms": 0.0, "imputed_supported_duration_ms": 0.0,
-        "max_place_diameter_m": np.nan, "max_distance_from_home_m": np.nan,
+        "geographic_diameter_m": np.nan, "max_distance_from_home_m": np.nan,
         "n_significant_places": np.nan, "n_significant_transitions": np.nan,
     }
     # Distance completeness diagnostics.
@@ -159,7 +159,7 @@ def recompute_timeline(fixes, *, start_ms, end_ms, max_gap_ms=60_000,
         intermediates["places"] = places.copy()
     if assignments.empty or places.empty:
         return _deliver()
-    results["max_place_diameter_m"] = max_place_diameter_m(places)
+    results["geographic_diameter_m"] = max_place_diameter_m(places)
     visits = build_place_visits(assignments, min_endpoint_dwell_ms=min_endpoint_dwell_ms)
     results["n_significant_places"] = n_significant_places(visits)
     results["n_significant_transitions"] = n_significant_transitions(visits)
@@ -330,7 +330,7 @@ def audit_completed_timeline(timeline, max_gap_ms=60_000, *,
 
 def pool_completed_mobility_features(estimates, completion):
     """Summarize the M complete timelines. No confidence-interval claim."""
-    names = ("trip_count", "path_length_m", "observed_smoothed_path_length_m", "imputed_path_length_m", "displacement_m", "endpoint_displacement_m", "raw_path_length_m", "home_time_ms", "max_place_diameter_m", "max_distance_from_home_m", "n_significant_places", "n_significant_transitions")
+    names = ("trip_count", "path_length_m", "observed_smoothed_path_length_m", "imputed_path_length_m", "displacement_m", "endpoint_displacement_m", "raw_path_length_m", "home_time_ms", "geographic_diameter_m", "max_distance_from_home_m", "n_significant_places", "n_significant_transitions")
     if estimates.empty or completion.empty or len(estimates) != len(completion):
         raise ValueError("Empty or misaligned imputation results")
     if not estimates.imputation.equals(completion.imputation):

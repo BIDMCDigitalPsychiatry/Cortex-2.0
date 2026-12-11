@@ -217,7 +217,7 @@ def run_participant(participant, *, m, output_dir):
             'observed_endpoint_displacement_m': observed.get('endpoint_displacement_m'),
             'observed_supported_duration_ms': observed.get('observed_supported_duration_ms'),
             'mean_imputed_supported_duration_ms': result['estimates']['imputed_supported_duration_ms'].mean(),
-            'observed_max_place_diameter_m': observed.get('max_place_diameter_m'),
+            'observed_geographic_diameter_m': observed.get('geographic_diameter_m'),
             'observed_max_distance_from_home_m': observed.get('max_distance_from_home_m'),
             'observed_n_significant_places': observed.get('n_significant_places'),
             'observed_n_significant_transitions': observed.get('n_significant_transitions'),
