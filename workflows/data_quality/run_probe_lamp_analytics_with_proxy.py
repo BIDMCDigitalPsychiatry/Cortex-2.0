@@ -109,6 +109,6 @@ print(
 # ============================================================
 
 runpy.run_path(
-    "workflows/probe_lamp_analytics_os.py",
+    "workflows/data_quality/probe_lamp_analytics_os.py",
     run_name="__main__",
 )

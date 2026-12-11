@@ -39,7 +39,7 @@ is_valid_run() {
 
     local path="$1"
 
-    python       workflows/check_gps_reliability_holdout_run.py       "${path}"
+    python       workflows/validation/reliability/check_gps_reliability_holdout_run.py       "${path}"
 }
 
 
@@ -77,7 +77,7 @@ run_extreme() {
 
 
     python \
-      workflows/run_gps_reliability_holdout_degradation_condition.py \
+      workflows/validation/reliability/run_gps_reliability_holdout_degradation_condition.py \
       --coverage "${coverage}" \
       --pattern "${pattern}" \
       --replicate "${replicate}"
@@ -129,7 +129,7 @@ run_intermediate() {
 
 
     python \
-      workflows/run_gps_reliability_holdout_intermediate_condition.py \
+      workflows/validation/reliability/run_gps_reliability_holdout_intermediate_condition.py \
       --coverage "${coverage}" \
       --n-runs "${k}" \
       --replicate "${replicate}"

@@ -14,8 +14,9 @@ authors = [
 ]
 dependencies = [
     "numpy>=1.24",
-    "pandas>=1.5",
+    "pandas>=2.0",
     "pyarrow>=12",
+    "scipy>=1.10",
     "PyYAML>=6",
     "pydantic>=2",
     "typer>=0.9",
@@ -25,6 +26,18 @@ dependencies = [
 dev = [
     "pytest>=7",
     "ruff>=0.5",
+]
+analysis = [
+    "scikit-learn",
+    "matplotlib",
+    "statsmodels",
+    "patsy",
+    "timezonefinder",
+    "pillow",
+    "usaddress",
+    "us",
+    "orjson",
+    "LAMP-core",
 ]
 
 [project.scripts]

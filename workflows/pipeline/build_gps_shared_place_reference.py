@@ -1,6 +1,6 @@
 """Build one retrospective place/home reference from BOTH Cortex raw GPS caches.
 
-Usage: PYTHONPATH=src python workflows/build_gps_shared_place_reference.py --participant AMO327
+Usage: PYTHONPATH=src python workflows/pipeline/build_gps_shared_place_reference.py --participant AMO327
 Existing references are never overwritten; remove a stale participant directory
 explicitly only after inspecting why its coverage/source scope changed.
 """

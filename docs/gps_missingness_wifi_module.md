@@ -330,22 +330,22 @@ Avoid:
 
 Primary workflows:
 
-- `workflows/build_cohort_hourly_context.py`
-- `workflows/model_gps_missingness_onsets.py`
-- `workflows/model_gps_nearby_lag_profile.py`
-- `workflows/model_gps_nearby_state.py`
-- `workflows/build_lamp_analytics_episode_os.py`
-- `workflows/model_gps_wifi_true_os_interaction.py`
-- `workflows/audit_wifi_evidence_by_true_os.py`
-- `workflows/audit_wifi_within_episode_by_true_os.py`
-- `workflows/audit_ios_gps_wifi_event_profile.py`
+- `workflows/data_quality/build_cohort_hourly_context.py`
+- `workflows/analysis/model_gps_missingness_onsets.py`
+- `workflows/analysis/model_gps_nearby_lag_profile.py`
+- `workflows/analysis/model_gps_nearby_state.py`
+- `workflows/data_quality/build_lamp_analytics_episode_os.py`
+- `workflows/analysis/model_gps_wifi_true_os_interaction.py`
+- `workflows/audits/audit_wifi_evidence_by_true_os.py`
+- `workflows/audits/audit_wifi_within_episode_by_true_os.py`
+- `workflows/audits/audit_ios_gps_wifi_event_profile.py`
 
 Supporting LAMP analytics inspection workflows:
 
-- `workflows/probe_lamp_analytics_os.py`
-- `workflows/find_local_lamp_analytics.py`
-- `workflows/inspect_lamp_analytics_structure.py`
-- `workflows/run_probe_lamp_analytics_with_proxy.py`
+- `workflows/data_quality/probe_lamp_analytics_os.py`
+- `workflows/data_quality/find_local_lamp_analytics.py`
+- `workflows/data_quality/inspect_lamp_analytics_structure.py`
+- `workflows/data_quality/run_probe_lamp_analytics_with_proxy.py`
 
 ## Key outputs
 

@@ -18,7 +18,7 @@ echo "Job ID: ${SLURM_JOB_ID}"
 
 PYTHON="/home/akargara/envs/socialmedia/bin/python"
 
-$PYTHON workflows/build_source_file_manifest.py \
+$PYTHON workflows/data_quality/build_source_file_manifest.py \
   --stream accelerometer
 
 echo "End: $(date)"

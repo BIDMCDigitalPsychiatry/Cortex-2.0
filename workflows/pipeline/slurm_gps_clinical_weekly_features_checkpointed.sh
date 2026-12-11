@@ -29,7 +29,7 @@ echo "Started: $(date)"
 echo "============================================================"
 
 python -u \
-  workflows/run_gps_clinical_weekly_features_checkpointed.py
+  workflows/pipeline/run_gps_clinical_weekly_features_checkpointed.py
 
 echo "============================================================"
 echo "Finished: $(date)"

@@ -46,7 +46,7 @@ ROOT = Path(
 
 ORIGINAL_SCRIPT = (
     REPO
-    / "workflows/"
+    / "workflows/pipeline/"
       "build_gps_clinical_weekly_features.py"
 )
 
