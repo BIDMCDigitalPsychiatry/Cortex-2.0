@@ -1,0 +1,109 @@
+name: acc_native
+version: '1.3'
+description: >-
+  Preprocessed native accelerometer samples: one row per distinct in-window
+  timestamp_ms of one device's record, in time order. Each row corresponds to
+  the in-window raw rows with that timestamp_ms; raw values and row indices are
+  not copied. x_g, y_g, z_g are device-frame axes in g, converted once from the
+  UTC day's resolved unit with no sign or axis change; NaN when the day's unit
+  is unknown or in conflict, for unresolved rows, and when no member was
+  finite. Invalid rows keep their values. n_merged counts the distinct finite
+  values at the millisecond (1 for exact copies); two or more are never
+  averaged: the row is unresolved and source_ambiguous (or multi_source, which
+  takes precedence); merge_spread_g is their largest per-axis range, null when
+  n_merged is 1 or the unit is unknown. invalid_reason is the first that
+  applies, in the order of allowed.invalid_reason. is_ambiguous_zero marks one
+  delivered value (n_merged 1) that is exactly (0, 0, 0) in raw units (-0.0
+  counts), regardless of invalid_reason; it is never set on a conflict row, and
+  zero duration is not evaluated. An ambiguous zero is not invalid: validity is
+  determined by the other rules, and the value is retained. With the report's
+  config.exclude_ambiguous_zero (default true) it is not feature-eligible.
+  is_batch marks batch-stamped deliveries (timing diagnostic, kept regardless
+  of invalid_reason). segment_id is the signal segment (acc_segments) of a
+  feature-eligible row and -1 for any other row. Missing native samples have no
+  row. Axis values retain float64 precision: the native rows must equal the raw
+  values converted once, and peak memory usage is determined by annotation
+  rather than this table. Produced by
+  cortex2_engine.accelerometer.pipeline.preprocess.
+required:
+  timestamp_ms: int64
+  n_merged: int32
+  x_g: float64
+  y_g: float64
+  z_g: float64
+  value_source: category
+  merge_spread_g: float32
+  is_valid: bool
+  invalid_reason: category
+  is_ambiguous_zero: bool
+  is_batch: bool
+  segment_id: int32
+optional: {}
+nullable:
+  - x_g
+  - y_g
+  - z_g
+  - merge_spread_g
+  - invalid_reason
+allowed:
+  value_source: [observed, unresolved]
+  invalid_reason:
+    - multi_source
+    - source_ambiguous
+    - batch_timing
+    - non_finite
+    - unit_conflict
+    - unit_unknown
+    - out_of_range
+increasing: timestamp_ms
+constraints:
+  n_merged: {min: 1}
+  merge_spread_g: {min: 0}
+  segment_id: {min: -1}
+# Provenance fields and diagnostics that are constant or follow
+# exactly from the stored columns. They are defined here, not stored. The
+# grid's provenance categories are in acc_grid_5hz.
+derived:
+  is_recorded: "True (constant): every row is a delivered millisecond"
+  is_observed: >-
+    value_source == "observed": a recorded native observation (one delivered
+    value; exact copies collapsed)
+  is_aggregated: >-
+    False (constant): distinct same-ms values are never averaged; value_source
+    is unresolved exactly when n_merged >= 2
+  is_resampled: "False (constant)"
+  is_gap_filled: "False (constant)"
+  is_observation_supported: not applicable (grid only)
+  is_valid: >-
+    invalid_reason is null (stored because every consumer filters on it).
+    Validity is not eligibility: use is_feature_eligible for features
+  is_feature_eligible: >-
+    is_valid and not (is_ambiguous_zero and report
+    config.exclude_ambiguous_zero); equals segment_id >= 0, the one test
+    every feature uses
+  is_value_available: >-
+    x_g, y_g and z_g all finite (false for unresolved rows, on unit_unknown and
+    unit_conflict days, and for non_finite rows)
+  ambiguous_zero_counts: >-
+    report zero.n_ms = count of is_ambiguous_zero; zero.n_valid = count of
+    is_ambiguous_zero and is_valid; same-millisecond groups with a zero
+    member are counted in zero.n_conflicts_with_zero_member
+  invalid_class: >-
+    source for multi_source, source_ambiguous (every same-ms conflict not
+    already multi_source) and batch_timing; unavailable for
+    unit_conflict and unit_unknown; confirmed_invalid for non_finite and
+    out_of_range (a provisional limit when report range.range_source is
+    config_fallback); null when valid. An ambiguous zero has no class of its
+    own: it is not invalid
+  batch_value_ok: >-
+    is_batch and is_value_available and max(|x_g|, |y_g|, |z_g|) <=
+    report range.range_g: a batch value that passes every value check
+    (batch_timing outranks the value reasons); its count is report
+    batch.n_ms_value_ok
+  rate_run_id: acc_segments.rate_run_id of the row's segment_id
+  raw_rows: in-window raw rows with the same timestamp_ms
+  sample_shortfall: >-
+    expected samples (time x rate) minus valid rows (feature-eligible rows
+    for the eligible variant), never from row counts;
+    stored per epoch in acc_quality_epoch (derived sample_shortfall), defined
+    in docs/accelerometer/quality.md section 4

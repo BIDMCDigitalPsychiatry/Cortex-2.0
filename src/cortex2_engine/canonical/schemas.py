@@ -18,6 +18,21 @@ SCHEMA_NAMES = {
     "nearby_device",}
 
 
+# Derived accelerometer tables (cortex2_engine.accelerometer), in their own
+# block so the stream list above can change without touching it.
+SCHEMA_NAMES |= {
+    "acc_native",
+    "acc_grid_5hz",
+    "acc_runs",
+    "acc_segments",
+    "acc_quality_epoch",
+    "acc_quality_day",
+    "acc_quality_hist",
+    "acc_quality_record",
+    "acc_feature_epoch",
+}
+
+
 def load_schema(name: str) -> dict:
     """
     Load one Cortex 2.0 canonical schema specification.
