@@ -1,0 +1,73 @@
+name: acc_segments
+version: '1.1'
+description: >-
+  One row per signal segment in the native table, ordered by time. segment_id
+  is the row position. Over the feature-eligible native rows (acc_native
+  derived is_feature_eligible), a segment starts where the gap exceeds
+  max_gap_ms (gap_gt_max), the rate run changes (rate_change), the resolved
+  unit changes (unit_change) or a row excluded for its source (multi_source,
+  source_ambiguous, batch_timing) lies between (source_boundary); split_reason
+  records the first applicable condition in that order, so an excluded stretch
+  longer than max_gap_ms gives gap_gt_max. start_ms and end_ms are the first
+  and last feature-eligible native timestamps, n_native the feature-eligible
+  native rows. rate_run_id is the segment's rate run (acc_runs.rate_run_id);
+  nominal_hz is its nominal rate, NaN when unknown. grid_path is slot for
+  4.5-5.5 Hz, aa above 5.5 Hz and none otherwise (no grid rows). q is the
+  decimation factor of the aa path (working grid 200 / q ms) and edge_ms its
+  filter half-length in ms; slots closer than edge_ms to start_ms or end_ms are
+  invalid. support_period_factor is the configuration value used to identify
+  gap-filled slots. grid_start_ms and n_grid_rows give the grid span (null
+  start when the span is empty). grid_unavailable_reason identifies why a
+  segment has no grid rows: rate_unknown (nominal_hz null),
+  rate_below_slot_band (nominal_hz below 4.5 Hz) or empty_span (a grid path
+  with no slots in its span); null when n_grid_rows > 0. Native rows exist in
+  every case: grid unavailability does not imply inactivity, zero acceleration
+  or missing native data. Produced by
+  cortex2_engine.accelerometer.pipeline.preprocess.
+required:
+  segment_id: int32
+  rate_run_id: int64
+  start_ms: int64
+  end_ms: int64
+  n_native: int64
+  nominal_hz: float64
+  split_reason: category
+  grid_path: category
+  q: Int64
+  edge_ms: float64
+  support_period_factor: float64
+  grid_start_ms: Int64
+  n_grid_rows: int64
+  grid_unavailable_reason: category
+optional: {}
+nullable:
+  - nominal_hz
+  - q
+  - edge_ms
+  - grid_start_ms
+  - grid_unavailable_reason
+allowed:
+  split_reason: [start, gap_gt_max, rate_change, unit_change, source_boundary]
+  grid_path: [slot, aa, none]
+  grid_unavailable_reason: [rate_unknown, rate_below_slot_band, empty_span]
+increasing: segment_id
+constraints:
+  segment_id: {min: 0}
+  rate_run_id: {min: 0}
+  n_native: {min: 1}
+  q: {min: 2}
+  edge_ms: {min: 0}
+  support_period_factor: {min: 1}
+  n_grid_rows: {min: 0}
+derived:
+  period_ms: 1000 / nominal_hz
+  n_native_unassigned: >-
+    slot path: n_native minus the segment's native_sample rows in
+    acc_grid_5hz (samples that lost every slot stay only in acc_native); the
+    total is report segments.n_native_unassigned
+  expected_grid_rows: >-
+    for a segment, n_grid_rows (stored; spans in
+    docs/accelerometer/preprocessing.md section 8). For a time interval
+    [a, b] in ms the slot
+    count is floor(b / 200) - ceil(a / 200) + 1; the grid is sparse, so a
+    missing slot has no row (acc_grid_5hz derived provenance 8)

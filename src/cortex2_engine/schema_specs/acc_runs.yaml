@@ -1,0 +1,110 @@
+name: acc_runs
+version: '1.1'
+description: >-
+  One row per rate run of one device's accelerometer record: an interval of the
+  rate timeline (finite, non-multi-source distinct milliseconds; including
+  batch-stamped timestamps unless excluded) with one sampling rate inside one
+  recording segment. Recording segments split where consecutive samples are
+  more than max_gap_ms apart (split_reason gap_gt_max). rate_nominal_hz is the
+  bin rate for binned runs (rate_bin_hz, set only for them), the measured rate
+  for off_bin and irregular runs (irregular runs are not assigned to a rate
+  bin; their measured rate comes from the centred period), or a borrowed or
+  declared rate for too_short runs; NaN when rate_source is none. A
+  rate_unstable run's rate and grid metrics come from the intervals of its
+  majority rate when those are regular (binned or off_bin), else from the whole
+  run. rate_source is run for a rate estimated from the run or one borrowed
+  from a run of the same recording segment, neighbour_segment for a binned
+  run's rate within RATE_BORROW_MAX_MS, declared for the declared rate, none
+  otherwise. n_timing_<class> count the intervals of each timing class
+  (accelerometer.timing.TIMING_CLASSES) ending at a sample of the run,
+  including the one leading into its first sample. They are timing-quality
+  diagnostics with windows of +-25 % of the period and count intervals rather
+  than samples: one_missing and multi_missing name interval lengths near 2 and
+  3+ periods, and an interval of 1.3 periods is ambiguous but does not bridge a
+  missing sample. Use cortex2_engine.accelerometer.bridges_missing to identify
+  intervals spanning missing samples and sample shortfall to estimate the
+  number missing (docs/accelerometer/preprocessing.md section 7). Timing-class
+  counts must not be summed to estimate missing samples. n_batch_rows counts
+  batch-stamped distinct milliseconds inside [start_ms, end_ms]. Produced by
+  cortex2_engine.accelerometer.sampling.annotate.
+required:
+  rate_run_id: int64
+  recording_segment_id: int64
+  start_ms: int64
+  end_ms: int64
+  duration_s: float64
+  n_observed: int64
+  p_hat_ms: float64
+  rate_measured_hz: float64
+  rate_bin_hz: float64
+  rate_nominal_hz: float64
+  rate_fit: category
+  rate_source: category
+  grid_consistency: float64
+  continuity: float64
+  n_timing_short: int64
+  n_timing_normal: int64
+  n_timing_one_missing: int64
+  n_timing_multi_missing: int64
+  n_timing_ambiguous: int64
+  n_timing_break: int64
+  reg_lag1: float64
+  reg_lag2: float64
+  reg_lag3: float64
+  reg_lag4: float64
+  reg1_implied: float64
+  adj_vs_two_apart_ratio: float64
+  adj_median_g: float64
+  value_pattern_unexplained: bool
+  rate_unstable: bool
+  split_reason: category
+  gap_before_ms: Int64
+  gap_after_ms: Int64
+  declared_rate_hz: float64
+  rate_matches_declared: boolean
+  n_batch_rows: int64
+optional: {}
+nullable:
+  - p_hat_ms
+  - rate_measured_hz
+  - rate_bin_hz
+  - rate_nominal_hz
+  - grid_consistency
+  - continuity
+  - reg_lag1
+  - reg_lag2
+  - reg_lag3
+  - reg_lag4
+  - reg1_implied
+  - adj_vs_two_apart_ratio
+  - adj_median_g
+  - gap_before_ms
+  - gap_after_ms
+  - declared_rate_hz
+  - rate_matches_declared
+allowed:
+  rate_fit: [binned, off_bin, irregular, too_short]
+  rate_source: [run, neighbour_segment, declared, none]
+  split_reason: [start, gap_gt_max, rate_change]
+increasing: start_ms
+constraints:
+  rate_run_id: {min: 0}
+  recording_segment_id: {min: 0}
+  duration_s: {min: 0}
+  n_observed: {min: 1}
+  grid_consistency: {min: 0, max: 1}
+  continuity: {min: 0, max: 1}
+  reg_lag1: {min: 0, max: 1}
+  reg_lag2: {min: 0, max: 1}
+  reg_lag3: {min: 0, max: 1}
+  reg_lag4: {min: 0, max: 1}
+  reg1_implied: {min: 0, max: 1}
+  n_timing_short: {min: 0}
+  n_timing_normal: {min: 0}
+  n_timing_one_missing: {min: 0}
+  n_timing_multi_missing: {min: 0}
+  n_timing_ambiguous: {min: 0}
+  n_timing_break: {min: 0}
+  gap_before_ms: {min: 1}
+  gap_after_ms: {min: 1}
+  n_batch_rows: {min: 0}

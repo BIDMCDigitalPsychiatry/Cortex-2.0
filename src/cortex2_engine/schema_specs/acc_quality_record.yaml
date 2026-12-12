@@ -1,0 +1,110 @@
+name: acc_quality_record
+version: '1.2'
+description: >-
+  Record-level accelerometer data quality, with one row per device record. Rows
+  can be concatenated across records and cohorts. Settings (window, epoch_ms,
+  tz_name, day_boundary_local, daily_status, expected_rate_hz with its
+  provenance and reference, gap_carry, max_gap_ms and max_gap_ms_is_default)
+  and the same-ms conflict counts (n_native_same_ms_conflict,
+  same_ms_conflict_share) are in the footer. Record totals are not stored: each
+  is the column sum of acc_quality_epoch (derived). n_utc_days counts the UTC
+  days with a native row and n_utc_days_unit_<source> those whose unit came
+  from each unit_source (preprocess report units.days). Each has_<key> field
+  indicates whether the corresponding device metadata key was supplied.
+  n_segment_gaps counts the gap_gt_max segment splits; longest_no_valid_ms (the
+  longest stretch with no feature-eligible row) is the largest acc_quality_day
+  value, so at most one day long, or, when daily aggregation is deferred, the
+  longest stretch over the whole window, unclipped: its meaning depends on the
+  footer's daily_status, and records of different daily_status are not compared
+  or pooled on it. n_grid_rows_outside_window counts grid rows outside W (slot
+  rounding at an inferred window's ends), excluded from all grid counts.
+  Calibration (cal_*) is a record-level diagnostic of measured gravity, not a
+  behavioural label: a full block is a UNIT_BLOCK_MS block of feature-eligible
+  native rows of one signal segment containing at least
+  UNIT_STILL_MIN_EXPECTED_FRAC of its expected samples (the unit detection
+  rule, on feature-eligible rows in g, cut by signal segment rather than
+  recording segment), and a still block one whose vector-magnitude SD is below
+  UNIT_STILL_REL_SD x 1 g. From the still-block mean vectors m (g): the median
+  and IQR of |m| - 1 and its RMS (mg), the per-axis min and max, and
+  cal_sphere_covered (every axis has a block mean below -0.3 g and one above
+  +0.3 g; null with no still block). Only when covered and with at least
+  UNIT_MIN_STILL_BLOCKS still blocks, a linear sphere fit |m|^2 = 2 o.m + c
+  gives the offsets o (mg), cal_gain = 1 / sqrt(c + |o|^2) (scales m - o onto 1
+  g) and the RMS of gain |m - o| - 1 (mg); otherwise they are null, meaning
+  diagnostic unavailable. Calibration corrections are not applied to the data.
+  These diagnostics do not infer non-wear, stillness, sleep or malfunction, and
+  do not affect validity, denominators or eligibility. Produced by
+  cortex2_engine.accelerometer.quality.quality_tables.
+required:
+  n_utc_days: int64
+  n_utc_days_unit_declared_confirmed: int64
+  n_utc_days_unit_declared_unconfirmed: int64
+  n_utc_days_unit_platform_confirmed: int64
+  n_utc_days_unit_detected: int64
+  n_utc_days_unit_record_level: int64
+  n_utc_days_unit_conflict: int64
+  n_utc_days_unit_none: int64
+  has_manufacturer: bool
+  has_model: bool
+  has_os_name: bool
+  has_os_version: bool
+  has_app_version: bool
+  has_sensor_name: bool
+  has_axis_frame: bool
+  has_declared_sampling_hz: bool
+  has_declared_range_g: bool
+  has_declared_unit: bool
+  has_declared_resolution: bool
+  has_metadata_source: bool
+  n_segment_gaps: int64
+  longest_no_valid_ms: int64
+  n_grid_rows_outside_window: int64
+  cal_n_full_blocks: int64
+  cal_n_still_blocks: int64
+  cal_vm_error_median_mg: float64
+  cal_vm_error_iqr_mg: float64
+  cal_rms_before_mg: float64
+  cal_x_min_g: float64
+  cal_x_max_g: float64
+  cal_y_min_g: float64
+  cal_y_max_g: float64
+  cal_z_min_g: float64
+  cal_z_max_g: float64
+  cal_sphere_covered: boolean
+  cal_offset_x_mg: float64
+  cal_offset_y_mg: float64
+  cal_offset_z_mg: float64
+  cal_gain: float64
+  cal_rms_after_mg: float64
+optional: {}
+nullable:
+  - cal_vm_error_median_mg
+  - cal_vm_error_iqr_mg
+  - cal_rms_before_mg
+  - cal_x_min_g
+  - cal_x_max_g
+  - cal_y_min_g
+  - cal_y_max_g
+  - cal_z_min_g
+  - cal_z_max_g
+  - cal_sphere_covered
+  - cal_offset_x_mg
+  - cal_offset_y_mg
+  - cal_offset_z_mg
+  - cal_gain
+  - cal_rms_after_mg
+constraints:
+  n_utc_days: {min: 0}
+  n_segment_gaps: {min: 0}
+  longest_no_valid_ms: {min: 0}
+  n_grid_rows_outside_window: {min: 0}
+  cal_n_full_blocks: {min: 0}
+  cal_n_still_blocks: {min: 0}
+  cal_vm_error_iqr_mg: {min: 0}
+  cal_rms_before_mg: {min: 0}
+  cal_gain: {min: 0}
+  cal_rms_after_mg: {min: 0}
+derived:
+  totals: >-
+    every acc_quality_epoch column summed over the record, and every derived
+    measure of acc_quality_epoch on those sums

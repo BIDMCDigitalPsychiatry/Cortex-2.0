@@ -1,0 +1,85 @@
+name: acc_grid_5hz
+version: '1.1'
+description: >-
+  Canonical 5 Hz grid: one row per 200 ms UTC slot (timestamp_ms a multiple of
+  200) inside a signal segment's grid span, in time order. The grid is sparse:
+  a slot with no row is missing or unavailable. It does not represent zero
+  acceleration, inactivity or an observation. x_g, y_g, z_g are in g in the
+  device frame and finite in every row. value_source native_sample: an
+  unchanged native value assigned to its nearest slot (slot path, nominal
+  4.5-5.5 Hz); interpolated: linear interpolation between the two bracketing
+  native samples (slot path); aa_filtered: linear working grid, Kaiser FIR
+  low-pass and decimation (nominal above 5.5 Hz); linear interpolation attenuates
+  passband amplitude at low native rates, and timestamp jitter limits stopband
+  attenuation (measured in docs/accelerometer/evidence.md). is_gap_filled is
+  true when the slot's bracketing feature-eligible native samples of its
+  segment (t_left <= timestamp_ms <= t_right) are more than
+  support_period_factor nominal periods apart (bridges_missing); it is false on
+  a native sample and for every native_sample row. filter_gap_weight
+  (aa_filtered rows only, null on the slot path) is the share of the FIR's
+  absolute tap weight on working samples strictly inside such an interval;
+  is_gap_filled only describes the interval bracketing the slot. is_valid is
+  false only within acc_segments.edge_ms of a segment end on the aa_filtered
+  path (filter edge); the value and is_gap_filled are retained, so an edge row
+  is gap-filled only when its own bracket bridges a missing sample.
+  native_dt_ms links a native_sample row to its native row and is null
+  otherwise. Produced by cortex2_engine.accelerometer.pipeline.grid_5hz.
+required:
+  timestamp_ms: int64
+  x_g: float64
+  y_g: float64
+  z_g: float64
+  segment_id: int32
+  value_source: category
+  is_gap_filled: bool
+  filter_gap_weight: float32
+  is_valid: bool
+  native_dt_ms: Int8
+optional: {}
+nullable:
+  - filter_gap_weight
+  - native_dt_ms
+allowed:
+  value_source: [native_sample, interpolated, aa_filtered]
+increasing: timestamp_ms
+constraints:
+  segment_id: {min: 0}
+  filter_gap_weight: {min: 0, max: 1}
+  native_dt_ms: {min: -100, max: 99}
+# Provenance fields that are constant or follow exactly from the
+# stored columns. They are defined here, not stored.
+derived:
+  is_observed: "False (constant): no grid value is a direct observation"
+  is_resampled: "True (constant)"
+  is_observation_supported: is_valid and not is_gap_filled
+  is_interpolated: value_source == "interpolated"
+  native_timestamp_ms: timestamp_ms + native_dt_ms (native_sample rows only)
+  is_aggregated: >-
+    False (constant): distinct same-ms native values are never averaged
+  # The eight provenance categories. Each grid row is in exactly one of 3-7;
+  # 1 and 2 are acc_native rows; 8 has no row.
+  provenance:
+    1 recorded native observation: >-
+      acc_native row with value_source observed; on the grid, a native_sample
+      row whose native row (native_timestamp_ms) is observed
+    2 aggregated native observation: >-
+      defined, never produced: distinct same-ms values are never averaged
+    3 nearest-slot assignment: >-
+      value_source == "native_sample" (always is_valid, never is_gap_filled)
+    4 observation-supported interpolation: >-
+      value_source == "interpolated" and not is_gap_filled
+    5 interpolation across missing native observations: >-
+      value_source == "interpolated" and is_gap_filled (still is_valid: valid
+      does not mean supported)
+    6 filtered and resampled value: >-
+      value_source == "aa_filtered" and is_valid; is_gap_filled reports its
+      own bracket and filter_gap_weight the bridged share of its filter
+      support
+    7 invalid filter-edge position: value_source == "aa_filtered" and not is_valid
+    8 missing or unavailable position: >-
+      a slot with no row. Missing positions are absent rows; the expected slot
+      count is arithmetic: floor(b / 200) - ceil(a / 200) + 1 slots in
+      [a, b] ms, minus the rows present. Inside a segment with no rows the
+      reason is acc_segments.grid_unavailable_reason; between segments it is
+      the next segment's split_reason; before the first or after the last
+      segment it is outside the record
