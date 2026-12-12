@@ -1,0 +1,96 @@
+name: acc_feature_epoch
+version: '1.0'
+description: >-
+  Accelerometer features for a single preprocessed device record per UTC epoch
+  [epoch_start_ms, epoch_start_ms + epoch_ms), in long format, with one row per
+  feature (in the order of features.FEATURES) and per epoch overlapping the
+  window W of the footer, including empty epochs. Rows are grouped by feature
+  and sorted by epoch_start_ms within each group. Epochs match the
+  acc_quality_epoch table identified in the footer (same epoch_ms and
+  quality_config_hash); join on epoch_start_ms after tables.check_same_run(...,
+  features.JOIN_KEYS). value is NaN exactly when availability is unavailable; a
+  computed zero is a valid numeric result and does not establish inactivity.
+  availability is available, limited (a value with one documented limitation in
+  reason) or unavailable (reason identifies the first applicable cause); reason
+  is null when available. availability describes computability only; native
+  features carry no coverage reason (consult coverage in the joined quality
+  table). n_used counts the inputs that contributed to the calculation
+  (feature-eligible native rows; used grid slots; jerk pairs), also when
+  unavailable. n_gap_filled (grid features only) counts the gap-filled valid
+  slots among the feature's candidate slots (past settling for hpfvm_mg and
+  sma_dynamic_mg); they are excluded from the mean unless include_gap_filled is
+  enabled in the footer. pair_ms (jerk features only) is the sum of the used
+  pairs' intervals in ms, the additive denominator. Units, inputs and roles are
+  in the footer's features. The footer's feature_constants hold the two filters
+  as literal second-order sections with their specifications: hpfvm_sos,
+  hpfvm_design (butterworth_highpass), hpfvm_order and hpfvm_cutoff_hz;
+  sma_gravity_sos, sma_gravity_design (elliptic_lowpass), sma_gravity_order,
+  sma_gravity_passband_hz, sma_gravity_ripple_db and sma_gravity_stopband_db
+  (the dynamic SMA gravity low-pass); and hpfvm_settling_slots and
+  sma_settling_slots. All are included in feature_config_hash. Definitions are
+  in docs/accelerometer/features.md. Produced by
+  cortex2_engine.accelerometer.features.feature_tables.
+required:
+  epoch_start_ms: int64
+  feature: category
+  value: float64
+  availability: category
+  reason: category
+  n_used: int32
+  n_gap_filled: Int32
+  pair_ms: Int64
+optional: {}
+nullable:
+  - value
+  - reason
+  - n_gap_filled
+  - pair_ms
+allowed:
+  feature:
+    - jerk_g_s
+    - vm_mean_g
+    - mad_mg
+    - enmo_mg
+    - hpfvm_mg
+    - sma_dynamic_mg
+    - jerk_all_pairs_g_s
+    - mad_native_mg
+    - enmo_native_mg
+    - sma_demeaned_mg
+  availability: [available, limited, unavailable]
+  reason:
+    - no_rows
+    - ambiguous_zero_only
+    - no_eligible_rows
+    - rate_unknown
+    - no_pairs
+    - no_grid_rows
+    - filter_edge
+    - gap_filled_only
+    - filter_settling
+    - too_few_samples
+    - rate_uncertain
+    - gap_filled
+    - partial
+constraints:
+  n_used: {min: 0}
+  n_gap_filled: {min: 0}
+  pair_ms: {min: 0}
+# Derived fields are calculated rather than stored.
+derived:
+  epoch_end_ms: min(epoch_start_ms + epoch_ms, window_end_ms) (footer values)
+  unit: footer features[feature].unit
+  input: footer features[feature].input (native rows or the 5 Hz grid)
+  role: >-
+    footer features[feature].role: primary (jerk_g_s, vm_mean_g,
+    enmo_native_mg, hpfvm_mg, sma_dynamic_mg), secondary (mad_mg) or
+    sensitivity; a role is not a validation status
+  additive_numerator: >-
+    value x n_used for means; value x pair_ms / 1000 for jerk; exact over a
+    union of epochs for every feature except mad_mg, mad_native_mg and
+    sma_demeaned_mg, whose epoch mean depends on the epoch
+  valid_grid_slots: >-
+    from the joined acc_quality_epoch row: n_grid_slot_assigned +
+    n_grid_interp_supported + n_grid_interp_gap_filled +
+    n_grid_filtered_supported + n_grid_filtered_gap_filled (filter_edge
+    slots are not valid)
