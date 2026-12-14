@@ -66,3 +66,4 @@ gps_reliability_holdout_*.err
 home_derivation_*/
 workflows/_gps_clinical_checkpoint_shim/
 workflows/*_local.py
+workflows/validation/*_local.py
