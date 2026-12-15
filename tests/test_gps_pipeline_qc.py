@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 
 from cortex2_engine.features.gps_intervals import build_gps_intervals
+from cortex2_engine.features.gps_outlier_handling import GPSOutlierConfig
 from cortex2_engine.features.gps_pipeline_qc import (
     GPSQCConfig,
     annotate_gps_fixes,
@@ -146,3 +147,45 @@ def test_build_gps_intervals_drops_nothing_after_cleaning():
         f, window_start_ms=0, window_end_ms=200_000, max_gap_ms=60_000
     )
     assert len(edges) == len(f) - 1
+
+
+# ---------------------------------------------------------------- fly-out integration
+
+OUTLIERS_ON = GPSQCConfig(outliers=GPSOutlierConfig(max_flyout_speed_kmh=250))
+HOME, FAR = 42.0, 42.05   # FAR is ~5.6 km north
+
+
+def test_flyout_detected_in_unsorted_input_keeps_order_and_index():
+    f = fixes([
+        [60_000, HOME, 0.0, 10.0],
+        [0, HOME, 0.0, 10.0],
+        [30_000, FAR, 0.0, 10.0],     # spike
+        [90_000, HOME, 0.0, 10.0],
+    ])
+    f.index = [5, 5, 6, 7]            # repeated labels too
+    a = annotate_gps_fixes(f, OUTLIERS_ON)
+    assert list(a.index) == [5, 5, 6, 7]
+    assert a.qc_reason.tolist() == ["kept", "kept", "flyout", "kept"]
+    assert clean_gps_fixes(f, OUTLIERS_ON).timestamp.tolist() == [0, 60_000, 90_000]
+
+
+def test_earlier_reason_wins_and_flyout_found_among_remaining():
+    f = fixes([
+        [0, HOME, 0.0, 10.0],
+        [30_000, FAR, 0.0, 10.0],     # spike
+        [45_000, HOME, 0.0, 0.0],     # invalid accuracy, removed first
+        [60_000, HOME, 0.0, 10.0],
+    ])
+    assert annotate_gps_fixes(f, OUTLIERS_ON).qc_reason.tolist() == [
+        "kept", "flyout", "nonpositive_accuracy", "kept",
+    ]
+
+
+def test_flyout_off_by_default():
+    f = fixes([[0, HOME, 0.0, 10.0], [30_000, FAR, 0.0, 10.0], [60_000, HOME, 0.0, 10.0]])
+    assert annotate_gps_fixes(f).qc_keep.all()
+
+
+def test_flyout_with_everything_removed():
+    f = fixes([[0, np.nan, 0.0, 10.0], [1, 0.0, 0.0, -1.0]])
+    assert not annotate_gps_fixes(f, OUTLIERS_ON).qc_keep.any()

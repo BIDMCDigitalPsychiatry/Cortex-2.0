@@ -1,5 +1,10 @@
 """Shared Cortex-2.0 point-level GPS quality control."""
 from dataclasses import dataclass
+from cortex2_engine.features.gps_outlier_handling import (
+    GPSOutlierConfig,
+    detect_gps_outliers,
+    OUTLIER_STATUS_FLYOUT
+)
 import numpy as np
 import pandas as pd
 
@@ -10,7 +15,7 @@ QC_REASON_INVALID_LAT_LON = "invalid_lat_lon"
 QC_REASON_NONPOSITIVE_ACCURACY = "nonpositive_accuracy"
 QC_REASON_ACCURACY_ABOVE_MAX = "accuracy_above_max"
 QC_REASON_DUPLICATE_TIMESTAMP = "duplicate_timestamp"
-QC_REASON_SPIKE = "spike"  # IN DEVELOPMENT
+QC_REASON_FLYOUT = "flyout"
 
 QC_REASON_ORDER = (
     QC_REASON_MISSING_FIELD,
@@ -18,6 +23,7 @@ QC_REASON_ORDER = (
     QC_REASON_NONPOSITIVE_ACCURACY,
     QC_REASON_ACCURACY_ABOVE_MAX,
     QC_REASON_DUPLICATE_TIMESTAMP,
+    QC_REASON_FLYOUT,
 )
 
 REQUIRED_COLUMNS = (
@@ -33,11 +39,12 @@ class GPSQCConfig:
     max_speed_kmh: float = 1000.0
     max_gap_ms: int = 60_000
     min_coverage_fraction: float | None = None
+    outliers: GPSOutlierConfig | None = None
 
 def annotate_gps_fixes(fixes, config: GPSQCConfig = GPSQCConfig()):
     """
     Classifies every GPS fix as either kept or removed based
-    on the quality control criteria defined in the config. For unsupported
+    on the quality control criteria defined in the config. For removed
     fixes, the reason for the classification is also provided in the
     following order:
 
@@ -47,7 +54,7 @@ def annotate_gps_fixes(fixes, config: GPSQCConfig = GPSQCConfig()):
     3. "nonpositive_accuracy"
     4. "accuracy_above_max"
     5. "duplicate_timestamp"
-    6. "spike" (IN DEVELOPMENT)
+    6. "flyout" (only when config.outliers is set)
 
     Adds columns "qc_reason" and "qc_keep"
     """
@@ -94,6 +101,26 @@ def annotate_gps_fixes(fixes, config: GPSQCConfig = GPSQCConfig()):
         .to_numpy()
     )
     mark_reason(duplicates, QC_REASON_DUPLICATE_TIMESTAMP)
+
+    # Fly-out/outlier detection, among fixes still kept
+    remaining = np.flatnonzero(reasons == QC_REASON_KEPT)
+    if config.outliers is not None:
+        order = np.argsort(
+            f["timestamp"].to_numpy()[remaining],
+            kind="mergesort"
+        )
+        sorted_positions = remaining[order]
+        kept_fixes = f.iloc[sorted_positions].reset_index(drop=True)
+
+        outlier_fixes = detect_gps_outliers(
+            kept_fixes,
+            config.outliers
+        )["outlier_status"].to_numpy()
+
+        # Map back to positions
+        flyout = np.zeros(len(f), dtype=bool)
+        flyout[sorted_positions[outlier_fixes == OUTLIER_STATUS_FLYOUT]] = True
+        mark_reason(flyout, QC_REASON_FLYOUT)
 
     f["qc_reason"] = reasons
     f["qc_keep"] = reasons == QC_REASON_KEPT
