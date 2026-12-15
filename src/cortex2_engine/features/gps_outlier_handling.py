@@ -5,9 +5,10 @@ Plan:
 2. Define a GPSOutlierConfig dataclass to hold config params
 3. Top -> Down functions:
   a. Detect outliers function [(fixes, config) -> DF with outliers flagged]
-  b. Interval definition function (imports combined)
-  c. Lift interval-level labels to fix-level
-     (one label per interval -> two labels per fix)
+  b. Define jumps and their speeds (one jump per fix pair)
+  c. Define bad jumps under 2 conditions where BOTH hold
+    c1. Accuracy is beyond limits AND
+    c2. Speed is too fast
   d. Snap back detection (A congruent to C)
   e. Find flyouts (some output should define ambiguous/unresolved)
 4. Back up with literature
