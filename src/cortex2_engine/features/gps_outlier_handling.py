@@ -1,19 +1,5 @@
 """
-Plan:
-
-1. Define statuses of each outlier detection type
-2. Define a GPSOutlierConfig dataclass to hold config params
-3. Top -> Down functions:
-  a. Detect outliers function [(fixes, config) -> DF with outliers flagged]
-  b. Define jumps and their speeds (one jump per fix pair)
-  c. Define bad jumps under 2 conditions where BOTH hold
-    c1. Accuracy is beyond limits AND
-    c2. Speed is too fast
-  d. Snap back detection (A congruent to C)
-  e. Find flyouts (some output should define ambiguous/unresolved)
-4. Back up with literature
-5. Define tests
-6. Implement into annotation funtion in GPS QC pipeline
+Shared Cortex-2.0 point-level outlier handling (QC extension).
 """
 
 from dataclasses import dataclass
