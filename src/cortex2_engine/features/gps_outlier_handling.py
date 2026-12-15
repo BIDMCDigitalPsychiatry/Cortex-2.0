@@ -29,6 +29,7 @@ class GPSOutlierConfig:
     Field                   | Purpose
     ----------------------------------------------------------------------
     max_flyout_speed_kmh    | Max speed cutoff for plausibility
+                            | i.e. min speed for detecting outlier spike
     snap_back_floor_m       | Allowance for additional accuracy congruency
     max_flyout_duration_ms  | Time cutoff for flyout interval (MUST be
                             | >= 2 * GPSQCConfig.max_gap_ms)
@@ -37,5 +38,5 @@ class GPSOutlierConfig:
     Passed in from GPSQCConfig: max_gap_ms
     """
     max_flyout_speed_kmh: float = 1000.0
-    snap_back_floor: float = 0.0
+    snap_back_floor_m: float = 0.0
     max_flyout_duration_ms: int = 600_000
