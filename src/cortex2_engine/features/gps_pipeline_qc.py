@@ -10,7 +10,6 @@ QC_REASON_INVALID_LAT_LON = "invalid_lat_lon"
 QC_REASON_NONPOSITIVE_ACCURACY = "nonpositive_accuracy"
 QC_REASON_ACCURACY_ABOVE_MAX = "accuracy_above_max"
 QC_REASON_DUPLICATE_TIMESTAMP = "duplicate_timestamp"
-QC_REASON_SPIKE = "spike"  # IN DEVELOPMENT
 
 QC_REASON_ORDER = (
     QC_REASON_MISSING_FIELD,
@@ -47,7 +46,6 @@ def annotate_gps_fixes(fixes, config: GPSQCConfig = GPSQCConfig()):
     3. "nonpositive_accuracy"
     4. "accuracy_above_max"
     5. "duplicate_timestamp"
-    6. "spike" (IN DEVELOPMENT)
 
     Adds columns "qc_reason" and "qc_keep"
     """
