@@ -1,8 +1,30 @@
-"""Shared Cortex-2.0 GPS quality control and temporal coverage diagnostics."""
+"""Shared Cortex-2.0 point-level GPS quality control."""
 from dataclasses import dataclass
 import numpy as np
 import pandas as pd
-from cortex2_engine.features.gps_intervals import build_gps_intervals
+
+# Reason codes for kept/removed GPS fixes
+QC_REASON_KEPT = "kept"
+QC_REASON_MISSING_FIELD = "missing_field"
+QC_REASON_INVALID_LAT_LON = "invalid_lat_lon"
+QC_REASON_NONPOSITIVE_ACCURACY = "nonpositive_accuracy"
+QC_REASON_ACCURACY_ABOVE_MAX = "accuracy_above_max"
+QC_REASON_DUPLICATE_TIMESTAMP = "duplicate_timestamp"
+
+QC_REASON_ORDER = (
+    QC_REASON_MISSING_FIELD,
+    QC_REASON_INVALID_LAT_LON,
+    QC_REASON_NONPOSITIVE_ACCURACY,
+    QC_REASON_ACCURACY_ABOVE_MAX,
+    QC_REASON_DUPLICATE_TIMESTAMP,
+)
+
+REQUIRED_COLUMNS = (
+    "timestamp",
+    "latitude",
+    "longitude",
+    "accuracy",
+)
 
 @dataclass(frozen=True)
 class GPSQCConfig:
@@ -11,41 +33,80 @@ class GPSQCConfig:
     max_gap_ms: int = 60_000
     min_coverage_fraction: float | None = None
 
+def annotate_gps_fixes(fixes, config: GPSQCConfig = GPSQCConfig()):
+    """
+    Classifies every GPS fix as either kept or removed based
+    on the quality control criteria defined in the config. For unsupported
+    fixes, the reason for the classification is also provided in the
+    following order:
 
-def clean_gps_fixes(fixes, config: GPSQCConfig = GPSQCConfig()):
-    """Deduplicate and apply positional-accuracy QC; never silently fill gaps."""
-    required={"timestamp", "latitude", "longitude", "accuracy"}
-    missing=required-set(fixes.columns)
+
+    1. "missing_field"
+    2. "invalid_lat_lon"
+    3. "nonpositive_accuracy"
+    4. "accuracy_above_max"
+    5. "duplicate_timestamp"
+
+    Adds columns "qc_reason" and "qc_keep"
+    """
+    missing = set(REQUIRED_COLUMNS) - set(fixes.columns)
+
     if missing:
         raise ValueError(f"Missing GPS fields: {sorted(missing)}")
-    f=fixes.copy()
-    for c in required:
-        f[c]=pd.to_numeric(f[c], errors="coerce")
-    f=f.dropna(subset=list(required))
-    f=f.loc[f.latitude.between(-90,90)&f.longitude.between(-180,180)&(f.accuracy>0)]
+
+    if {"qc_keep", "qc_reason"} & set(fixes.columns):
+        raise ValueError("Input fixes already annotated")
+
+    f = fixes.copy()
+
+    # Numeric conversion and NaN handling
+    for col in REQUIRED_COLUMNS:
+        f[col] = pd.to_numeric(f[col], errors="coerce")
+
+    # Track reasons positionally
+    reasons = np.full(len(f), QC_REASON_KEPT, dtype=object)
+
+    def mark_reason(condition, reason):
+        condition = np.asarray(condition, dtype=bool)
+        reasons[condition & (reasons == QC_REASON_KEPT)] = reason
+
+    # Missing
+    mark_reason(f[list(REQUIRED_COLUMNS)].isna().any(axis=1), QC_REASON_MISSING_FIELD)
+
+    # Invalid latitude/longitude
+    mark_reason(~(f.latitude.between(-90, 90) & f.longitude.between(-180, 180)), QC_REASON_INVALID_LAT_LON)
+
+    # Non-positive accuracy
+    mark_reason(~(f.accuracy > 0), QC_REASON_NONPOSITIVE_ACCURACY)
+
+    # Accuracy above max
     if config.max_accuracy_m is not None:
-        f=f.loc[f.accuracy<=config.max_accuracy_m]
-    f=f.sort_values("timestamp",kind="mergesort").drop_duplicates("timestamp").reset_index(drop=True)
+        mark_reason(~(f.accuracy <= config.max_accuracy_m), QC_REASON_ACCURACY_ABOVE_MAX)
+
+    # Duplicate timestamps, among fixes still kept
+    remaining = np.flatnonzero(reasons == QC_REASON_KEPT)
+    duplicates = np.zeros(len(f), dtype=bool)
+    duplicates[remaining] = (
+        pd.Series(f["timestamp"].to_numpy()[remaining])
+        .duplicated(keep="first")
+        .to_numpy()
+    )
+    mark_reason(duplicates, QC_REASON_DUPLICATE_TIMESTAMP)
+
+    f["qc_reason"] = reasons
+    f["qc_keep"] = reasons == QC_REASON_KEPT
+
     return f
 
+def clean_gps_fixes(fixes, config: GPSQCConfig = GPSQCConfig()):
+    """
+    Wrapper for annotate_gps_fixes that returns only the supported fixes.
+    """
+    annotated = annotate_gps_fixes(fixes, config=config)
 
-def quality_and_coverage(fixes, *, start_ms, end_ms, config=GPSQCConfig()):
-    f=clean_gps_fixes(fixes, config=config)
-    e=build_gps_intervals(f,window_start_ms=int(start_ms),window_end_ms=int(end_ms),max_gap_ms=config.max_gap_ms)
-    if len(e):
-        e=e.copy()
-        e["plausible_speed"]=(pd.to_numeric(e.speed_kmh,errors="coerce")<=config.max_speed_kmh).fillna(False)
-        e["qc_supported"]=e.supported.fillna(False)&e.plausible_speed
-    else:
-        e["qc_supported"]=pd.Series(dtype=bool)
-    duration=int(end_ms)-int(start_ms)
-    supported_ms=float(e.loc[e.qc_supported,"duration_ms"].sum()) if len(e) else 0.0
-    fraction=supported_ms/duration if duration>0 else np.nan
-    gaps=e.loc[~e.supported.fillna(False),"duration_ms"].to_numpy(float) if len(e) else np.array([])
-    return f,e,{
-        "n_fixes":len(f),"supported_duration_ms":supported_ms,
-        "coverage_fraction":fraction,
-        "n_long_gaps":len(gaps),"max_long_gap_ms":float(gaps.max()) if len(gaps) else 0.0,
-        "meets_coverage_threshold":bool(np.isfinite(fraction) and
-            (config.min_coverage_fraction is None or fraction>=config.min_coverage_fraction)),
-    }
+    return (
+        annotated.loc[annotated.qc_keep]
+        .drop(columns=["qc_reason", "qc_keep"])
+        .sort_values("timestamp", kind="mergesort")
+        .reset_index(drop=True)
+    )
