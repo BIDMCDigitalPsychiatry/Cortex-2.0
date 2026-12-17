@@ -84,6 +84,9 @@ TRIP_ACCELERATION_NOISE = 1.0
 MAX_GAP_MS = 60_000
 COMPATIBILITY_MULTIPLIER = 1.0
 
+# Single QC Config for the weekly build
+QC_CONFIG = GPSQCConfig(max_gap_ms=MAX_GAP_MS, max_accuracy_m=None)
+
 
 DC = Path("/shared/Digital Clinic")
 
@@ -394,8 +397,7 @@ for participant_id in sorted(
             continue
 
         # Shared accuracy/deduplication QC before interval construction.
-        day_raw = clean_gps_fixes(day_raw, GPSQCConfig(
-            max_gap_ms=MAX_GAP_MS, max_accuracy_m=None))
+        day_raw = clean_gps_fixes(day_raw, QC_CONFIG)
 
         intervals = (
             build_gps_intervals(
@@ -485,7 +487,7 @@ for participant_id in sorted(
         trajectory = (
             add_gps_trajectory_plausibility(
                 spatial,
-                max_plausible_speed_kmh=1000.0,
+                max_plausible_speed_kmh=QC_CONFIG.max_speed_kmh,
             )
         )
 
@@ -815,7 +817,7 @@ for participant_id in sorted(
 
             window_edges = add_gps_trajectory_plausibility(
                 window_edges,
-                max_plausible_speed_kmh=1000.0,
+                max_plausible_speed_kmh=QC_CONFIG.max_speed_kmh,
             )
 
             visits = build_place_visits(
