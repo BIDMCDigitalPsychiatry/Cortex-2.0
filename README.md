@@ -65,6 +65,7 @@ The current implementation includes:
 - source/export boundary representation
 - source availability classification
 - GPS and accelerometer temporal data quality
+- accelerometer preprocessing, data quality and epoch features: five primary features and MAD as a secondary feature, with sensitivity variants (`cortex2_engine.accelerometer`; see [Accelerometer](#accelerometer))
 - screen observation summaries
 - temporal missingness metrics
 - automated validation tests
@@ -81,6 +82,26 @@ Install in editable mode:
 pip install -e .
 ```
 
+This installs the core dependencies, SciPy included: the accelerometer
+features run their filters with `scipy.signal.sosfilt`
+(`docs/accelerometer/features.md`, Filters), so importing
+`cortex2_engine.accelerometer` needs SciPy. Its preprocessing and quality
+code does not call SciPy; it uses NumPy and pandas, and pyarrow for Parquet
+files. `scipy>=1.13.1` is the declared minimum and the oldest version tested;
+the newest tested is 1.17.1. The accelerometer package
+(`cortex2_engine.accelerometer`) is tested in two environments: Python 3.10
+with NumPy 1.26, pandas 2.2, pyarrow 25 and SciPy 1.13.1, and Python 3.11
+with NumPy 2.4, pandas 3.1, pyarrow 26 and SciPy 1.17.1. The older declared
+minimums of the other dependencies (`numpy>=1.24`, `pandas>=1.5`,
+`pyarrow>=12`) are declared, not tested with it.
+
+Not declared (they predate the accelerometer features and are not in the
+core list): `cortex2_engine.features.gps_literature` imports scikit-learn,
+and the scripts in `workflows/` also need packages such as matplotlib,
+statsmodels, scikit-learn, timezonefinder, Pillow, LAMP-core, usaddress,
+us, patsy, orjson, tqdm, pyproj and pyogrio. Install them separately to
+run those scripts.
+
 For development dependencies:
 
 ```bash
@@ -93,6 +114,62 @@ Run the test suite:
 pytest -q
 ```
 
+## Accelerometer
+
+`cortex2_engine.accelerometer` turns one device's raw accelerometer rows
+into a native table and a canonical 5 Hz grid with provenance, then
+epoch data-quality tables and epoch features. Quick start, on synthetic
+data:
+
+```python
+import numpy as np, pandas as pd
+from cortex2_engine.accelerometer import feature_tables, grid_5hz, preprocess, quality_tables
+
+t = 1_700_000_400_000 + np.arange(300) * 200               # 60 s at 5 Hz, UTC ms
+z = 1 + 0.3 * np.sin(2 * np.pi * 1.3 * (t - t[0]) / 1000)  # vertical motion, g
+df = pd.DataFrame({"timestamp_ms": t, "x": 0.0, "y": 0.0, "z": z, "unit": "g"})
+res = preprocess(df, window=(int(t[0]), int(t[0]) + 60_000))
+grid = grid_5hz(res.native, res.segments)
+q = quality_tables(res, grid, epoch_ms=10_000)
+f = feature_tables(res, grid, q.report, include_gap_filled=False)
+f.epochs, f.report
+```
+
+Public API (`cortex2_engine.accelerometer`):
+
+- `preprocess(df, config=None, *, window=None, device_metadata=None, record_unit=None)`:
+  raw rows to the native table, rate runs, segments and a report
+  (`AccPreprocessResult`); settings in `AccPreprocessConfig`.
+- `grid_5hz(native, segments)`: the canonical 5 Hz grid.
+- `quality_tables(pre, grid, *, epoch_ms=10_000, tz_name=None, ...)`: epoch,
+  day, histogram and record quality tables (`AccQualityResult`).
+- `feature_tables(pre, grid, quality_report, *, include_gap_filled=False)`:
+  one long table of every feature per quality epoch (`AccFeatureResult`);
+  `FEATURES` gives each feature's unit, input and role.
+- `read_preprocess_outputs(paths, *, native_columns=None, grid_columns=None)`:
+  reads the four preprocess files after checking their run identity;
+  `FEATURE_NATIVE_COLUMNS` and `FEATURE_GRID_COLUMNS` are the columns
+  `feature_tables` needs.
+- `JOIN_KEYS`: the footer keys that must match before a feature table is
+  joined to a quality table.
+- `bridges_missing`, `day_starts_utc_ms`, `full_record_unit` and
+  `TimestampUnitError`: the missing-sample rule, local day starts, the
+  record-level unit for slice runs, and the error for timestamps in seconds
+  or microseconds.
+- Parquet output: `cortex2_engine.accelerometer.tables` (`write_table`,
+  `read_table`, `read_table_metadata`, `check_same_run`).
+
+Documentation (`docs/accelerometer/`):
+
+- `preprocessing.md`: signal processing, observation semantics, settings
+  and constants, run identity.
+- `quality.md`: quality measures, their denominators and interpretation.
+- `features.md`: feature equations, units, inputs, availability and
+  limitations.
+- `evidence.md`: source checks and synthetic measurements behind the rules.
+- `decisions.md`: current methodological decisions and rejected
+  alternatives.
+
 ## Command line
 
 ```bash
@@ -104,6 +181,7 @@ cortex2 info
 
 ```text
 src/cortex2_engine/
+    accelerometer/
     adapters/
     canonical/
     quality/

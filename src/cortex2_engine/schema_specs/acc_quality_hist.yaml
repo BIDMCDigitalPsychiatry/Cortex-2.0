@@ -1,0 +1,31 @@
+name: acc_quality_hist
+version: '1.0'
+description: >-
+  Accelerometer interval and gap histograms for a single device, in long
+  format: one row per non-zero bin, aggregated across days, records or cohorts
+  by summing n. valid_interval_ms counts the intervals between consecutive
+  feature-eligible native rows of one signal segment (each no longer than
+  max_gap_ms), one bin per whole ms: bin is the interval in ms, so every 1.5 P
+  of bridges_missing is an edge. segment_gap_ms counts the gaps start_ms -
+  previous end_ms of gap_gt_max segment splits (acc_segments); bin k holds gaps
+  in [edge k, edge k + 1) of the footer's constants.segment_gap_edges_ms
+  (unique rint(10^(j/100)) ms for j = 0..900: 780 integer edges, a value on a
+  bin edge belongs to the higher bin; the last bin is open). Intervals are
+  assigned to the day of the later sample; gaps are assigned to the start day
+  of the later segment. day_start_utc_ms is the acc_quality_day key, null when
+  daily aggregation is deferred because the time zone is unknown; the record
+  histogram is the sum over days. Produced by
+  cortex2_engine.accelerometer.quality.quality_tables.
+required:
+  day_start_utc_ms: Int64
+  histogram: category
+  bin: int32
+  n: int64
+optional: {}
+nullable:
+  - day_start_utc_ms
+allowed:
+  histogram: [valid_interval_ms, segment_gap_ms]
+constraints:
+  bin: {min: 0}
+  n: {min: 1}

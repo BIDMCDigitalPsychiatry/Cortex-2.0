@@ -16,6 +16,7 @@ dependencies = [
     "numpy>=1.24",
     "pandas>=1.5",
     "pyarrow>=12",
+    "scipy>=1.13.1",
     "PyYAML>=6",
     "pydantic>=2",
     "typer>=0.9",
@@ -23,7 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7",
+    "pytest>=7.3",
     "ruff>=0.5",
 ]
 
@@ -35,6 +36,11 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: wall-clock guard tests"]
+# Test files are synthetic: a passing session removes its own, a failing one
+# keeps them (at most 3 sessions). "none" would skip pytest's folder lock and
+# delete the folders of a concurrent session.
+tmp_path_retention_policy = "failed"
 
 [tool.ruff]
 line-length = 88
