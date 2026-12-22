@@ -142,6 +142,7 @@ def test_no_trips_gives_empty_table():
     assert f["speed_n_usable_edges"] == 0
     assert np.isnan(f["speed_moving_time_fraction"])
     assert np.isnan(f["speed_trip_mean_kmh"])
+    assert np.isnan(f["speed_trip_smoothed_mean_kmh"])
 
 
 def test_overlapping_edges_rejected():
@@ -180,3 +181,50 @@ def test_end_to_end_from_raw_fixes():
     assert f["speed_n_moving_edges"] == 5
     assert f["speed_moving_time_fraction"] == pytest.approx(1.0)
     assert t.loc[0, "mean_speed_kmh"] == pytest.approx(60.0, rel=1e-3)
+    assert t.loc[0, "smoothed_speed_kmh"] == pytest.approx(60.0, rel=0.02)
+
+
+def _trajectory_from_fixes(fixes, end_ms):
+    intervals = build_gps_intervals(
+        clean_gps_fixes(fixes), window_start_ms=0, window_end_ms=end_ms, max_gap_ms=MIN
+    )
+    return add_gps_trajectory_plausibility(add_gps_spatial_semantics(intervals))
+
+
+def test_smoothed_speed_removes_jitter_on_slow_dense_trip():
+    # 10 min walk north at 1.4 m/s (5.04 km/h), one fix per second, 3 m jitter.
+    rng = np.random.default_rng(0)
+    n = 600
+    noise = rng.normal(0, 3, (n, 2))
+    fixes = pd.DataFrame({
+        "timestamp": np.arange(n) * 1000,
+        "latitude": 42 + (1.4 * np.arange(n) + noise[:, 1]) / 111_195.0,
+        "longitude": -71 + noise[:, 0] / (111_195.0 * np.cos(np.deg2rad(42))),
+        "accuracy": 10.0,
+    })
+    traj = _trajectory_from_fixes(fixes, n * 1000)
+    f, t = compute_gps_speed_features(traj, pd.DataFrame({"trip_start_ms": [0], "trip_end_ms": [n * 1000]}))
+    assert t.loc[0, "mean_speed_kmh"] > 2 * 5.04  # raw distance counts the jitter
+    assert t.loc[0, "smoothed_speed_kmh"] == pytest.approx(5.04, rel=0.1)
+    assert t.loc[0, "smoothed_duration_s"] == pytest.approx(t.loc[0, "observed_duration_s"])
+    assert f["speed_trip_smoothed_mean_kmh"] == pytest.approx(t.loc[0, "smoothed_speed_kmh"])
+
+
+def test_smoothed_distance_from_trips_is_reused():
+    edges = _edges([(10, 5_000, "move"), (10, 5_000, "move")])
+    trips = _trips((0, 20))
+    trips["path_distance_smooth_obs_m"] = [4_000.0]
+    trips["smoothing_coverage_fraction"] = [0.5]  # only half the time was smoothable
+    f, t = compute_gps_speed_features(edges, trips)
+    assert t.loc[0, "smoothed_duration_s"] == pytest.approx(10 * 60)
+    assert t.loc[0, "smoothed_speed_kmh"] == pytest.approx(24.0)
+    assert f["speed_trip_smoothed_mean_kmh"] == pytest.approx(24.0)
+
+
+def test_smoothed_speed_is_nan_when_nothing_can_be_smoothed():
+    # Edge tables without coordinates or accuracy cannot be smoothed.
+    f, t = compute_gps_speed_features(_edges([(10, 5_000, "move")]), _trips((0, 10)))
+    assert t.loc[0, "mean_speed_kmh"] == pytest.approx(30.0)
+    assert np.isnan(t.loc[0, "smoothed_speed_kmh"])
+    assert t.loc[0, "smoothed_duration_s"] == 0
+    assert np.isnan(f["speed_trip_smoothed_mean_kmh"])

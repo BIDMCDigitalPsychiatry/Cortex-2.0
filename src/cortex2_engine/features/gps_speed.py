@@ -13,6 +13,10 @@ speed is only taken from edges the pipeline trusts: temporally supported
 flagged ``implausible_speed``. Gaps therefore never count as slow, stationary
 samples. An edge counts as moving only when its displacement exceeds the
 combined GPS accuracy of its endpoints, so jitter while still is not motion.
+
+Each trip gets two speeds: ``mean_speed_kmh`` from the raw edge distances and
+``smoothed_speed_kmh`` from the Kalman/RTS-smoothed path. They agree on vehicle
+trips; on slow trips with ~1 s sampling, jitter inflates the raw one.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from cortex2_engine.features.gps_trajectory_plausibility import (
     TRAJECTORY_STATUS_IMPLAUSIBLE_SPEED,
     TRAJECTORY_STATUS_INVALID_DURATION,
 )
+from cortex2_engine.features.gps_trip_features import add_smoothed_trip_path_distances
 
 TRIP_ID_COLUMNS = (
     "trip_id",
@@ -35,6 +40,7 @@ TRIP_ID_COLUMNS = (
     "origin_place_candidate_id",
     "destination_place_candidate_id",
 )
+SMOOTHED_COLUMNS = ("path_distance_smooth_obs_m", "smoothing_coverage_fraction")
 
 
 def classify_edge_motion(trajectory: pd.DataFrame) -> pd.DataFrame:
@@ -154,9 +160,48 @@ def _trip_speeds(edges: pd.DataFrame, trips: pd.DataFrame) -> pd.DataFrame:
     return rows
 
 
+def _add_smoothed_speeds(
+    rows: pd.DataFrame,
+    edges: pd.DataFrame,
+    trips: pd.DataFrame,
+    acceleration_noise_density_m_s1p5: float,
+) -> pd.DataFrame:
+    """Speed from the Kalman/RTS-smoothed path, which removes GPS jitter.
+
+    Reuses the trip builder's smoothed distance when ``trips`` already has it
+    (``recompute_timeline`` output); otherwise smooths the observed edges here.
+    """
+    if set(SMOOTHED_COLUMNS).issubset(trips.columns):
+        smoothed = trips[list(SMOOTHED_COLUMNS)].reset_index(drop=True)
+    else:
+        observed = edges
+        if "involves_imputation" in edges.columns:
+            observed = edges.loc[~edges["involves_imputation"].fillna(False).astype(bool)]
+        smoothed = add_smoothed_trip_path_distances(
+            observed,
+            trips[["trip_start_ms", "trip_end_ms"]].reset_index(drop=True),
+            acceleration_noise_density_m_s1p5=acceleration_noise_density_m_s1p5,
+        )[list(SMOOTHED_COLUMNS)]
+
+    distance = pd.to_numeric(smoothed["path_distance_smooth_obs_m"], errors="coerce")
+    coverage = pd.to_numeric(smoothed["smoothing_coverage_fraction"], errors="coerce")
+    rows["smoothed_distance_m"] = distance.to_numpy()
+    # Blocks that could not be smoothed are left out of the distance, so leave
+    # their time out too.
+    rows["smoothed_duration_s"] = np.where(
+        np.isfinite(distance), rows["observed_duration_s"] * coverage, 0.0
+    )
+    rows["smoothed_speed_kmh"] = _time_weighted_speed_kmh(
+        rows["smoothed_distance_m"], rows["smoothed_duration_s"]
+    )
+    return rows
+
+
 def compute_gps_speed_features(
     trajectory: pd.DataFrame,
     trips: pd.DataFrame,
+    *,
+    acceleration_noise_density_m_s1p5: float = 1.0,
 ) -> tuple[dict, pd.DataFrame]:
     """Per-trip speed, and a summary over all trips in the window.
 
@@ -168,6 +213,11 @@ def compute_gps_speed_features(
         Trips for the same window, with ``trip_start_ms`` and ``trip_end_ms``
         (e.g. ``build_observed_trips`` output, or
         ``recompute_timeline(..., return_intermediates=True)[1]["trips"]``).
+        If it already has ``path_distance_smooth_obs_m`` and
+        ``smoothing_coverage_fraction`` (``recompute_timeline`` adds them),
+        those are reused for the smoothed speed.
+    acceleration_noise_density_m_s1p5
+        Smoother setting, used only when ``trips`` has no smoothed distance.
 
     Returns
     -------
@@ -179,13 +229,18 @@ def compute_gps_speed_features(
         ``speed_moving_time_fraction`` (moving / observed time), and
         ``speed_trip_mean_kmh``: all trips' observed distance / observed time,
         so each trip counts by how long it was observed and second-long
-        artifact trips barely move it.
+        artifact trips barely move it. ``speed_trip_smoothed_mean_kmh``: the
+        same over the smoothed path.
     trip_speeds: DataFrame
         One row per trip: edge counts, observed and moving duration and
         distance, ``observed_fraction`` (observed / elapsed time),
         ``moving_fraction`` (moving / observed time) and ``mean_speed_kmh``
-        (observed distance / observed time, stops included). Speeds are NaN
-        when the trip has no observed time.
+        (observed distance / observed time, stops included), and
+        ``smoothed_distance_m``, ``smoothed_duration_s`` and
+        ``smoothed_speed_kmh`` from the Kalman/RTS-smoothed path. Raw GPS
+        jitter inflates ``mean_speed_kmh`` on slow trips with dense sampling;
+        the smoothed speed is robust to it. Speeds are NaN when the trip has
+        no observed (or no smoothable) time.
     """
     edges = classify_edge_motion(trajectory)
 
@@ -196,6 +251,9 @@ def compute_gps_speed_features(
         if missing:
             raise ValueError("trips missing: " + ", ".join(sorted(missing)))
         trip_speeds = _trip_speeds(edges, trips)
+        trip_speeds = _add_smoothed_speeds(
+            trip_speeds, edges, trips, acceleration_noise_density_m_s1p5
+        )
 
     def total(column):
         return float(trip_speeds[column].sum()) if len(trip_speeds) else 0.0
@@ -214,6 +272,12 @@ def compute_gps_speed_features(
         "speed_moving_time_fraction": moving_s / observed_s if observed_s > 0 else np.nan,
         "speed_trip_mean_kmh": float(
             _time_weighted_speed_kmh(total("observed_distance_m"), observed_s)
+        ),
+        "speed_trip_smoothed_mean_kmh": float(
+            _time_weighted_speed_kmh(
+                trip_speeds["smoothed_distance_m"].sum() if len(trip_speeds) else 0.0,
+                total("smoothed_duration_s"),
+            )
         ),
     }
     return features, trip_speeds
