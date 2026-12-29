@@ -1,0 +1,91 @@
+name: acc_quality_day
+version: '1.1'
+description: >-
+  Daily accelerometer data quality for a single device: one row per rule-A day
+  [day_start_utc_ms, day_end_utc_ms) that overlaps the window W, in the
+  footer's IANA zone (tz_name) with its day_boundary_local. Rule A: a day
+  starts at the first instant of its boundary wall time (fold 0 when the wall
+  time repeats; the transition instant when it is skipped), so days affected by
+  daylight saving time retain their actual duration (23, 23.5, 24.5 or 25 h).
+  No daily rows are produced when the time zone is unknown (footer daily_status
+  deferred_unknown_timezone). Each day consists of complete epochs (every day
+  start inside W is a multiple of epoch_ms, otherwise quality_tables raises an
+  error), and every value column is the sum of the day's acc_quality_epoch
+  rows, with the same meaning; the derived expressions of acc_quality_epoch
+  apply unchanged. Expected counts from empty epochs are included in daily
+  totals. n_segment_gaps counts the gap_gt_max splits (acc_segments) whose
+  later segment starts in the day. longest_no_valid_ms is the longest stretch
+  with no feature-eligible native row, from the window start or a
+  feature-eligible row to the next such row or the window end (the length of [a, b)),
+  clipped to the day and W; aggregated by max. A day is partial (is_partial_day)
+  when the window starts or ends inside it. Produced by
+  cortex2_engine.accelerometer.quality.quality_tables.
+required:
+  day_start_utc_ms: int64
+  day_end_utc_ms: int64
+  ms_multi_source: int64
+  ms_run_binned: int64
+  ms_run_uncertain: int64
+  ms_run_rate_unknown: int64
+  ms_gap_carried: int64
+  ms_gap_carried_uncertain: int64
+  ms_gap_rate_unknown: int64
+  n_native_rows_multi_source: int64
+  n_native_rows_run_binned: int64
+  n_native_rows_run_uncertain: int64
+  n_native_rows_run_rate_unknown: int64
+  n_native_rows_gap_carried: int64
+  n_native_rows_gap_carried_uncertain: int64
+  n_native_rows_gap_rate_unknown: int64
+  n_native_valid_binned: int64
+  n_native_valid_uncertain: int64
+  n_native_eligible_binned: int64
+  n_native_eligible_uncertain: int64
+  n_native_ambiguous_zero: int64
+  n_native_batch: int64
+  n_invalid_multi_source: int64
+  n_invalid_source_ambiguous: int64
+  n_invalid_batch_timing: int64
+  n_invalid_non_finite: int64
+  n_invalid_unit_conflict: int64
+  n_invalid_unit_unknown: int64
+  n_invalid_out_of_range: int64
+  n_invalid_binned_source: int64
+  n_invalid_binned_unavailable: int64
+  n_invalid_binned_confirmed_invalid: int64
+  n_valid_intervals: int64
+  n_intervals_bridging_missing: int64
+  ms_intervals_bridging_missing: int64
+  n_grid_expected: int64
+  n_grid_slot_assigned: int64
+  n_grid_interp_supported: int64
+  n_grid_interp_gap_filled: int64
+  n_grid_filtered_supported: int64
+  n_grid_filtered_supported_weighted: int64
+  n_grid_filtered_gap_filled: int64
+  n_grid_filter_edge: int64
+  n_grid_unavailable: int64
+  native_expected_run_x1000: int64
+  native_expected_gap_x1000: int64
+  native_expected_measured: float64
+  native_expected_uncertain: float64
+  filter_gap_weight_sum: float64
+  n_segment_gaps: int64
+  longest_no_valid_ms: int64
+optional: {}
+nullable: []
+increasing: day_start_utc_ms
+constraints:
+  n_segment_gaps: {min: 0}
+  longest_no_valid_ms: {min: 0}
+derived:
+  local_date: >-
+    the local calendar date D in tz_name whose rule-A start is
+    day_start_utc_ms
+  day_length_ms: day_end_utc_ms - day_start_utc_ms (real length)
+  ms_in_window: sum of the seven ms_* columns
+  is_partial_day: ms_in_window < day_length_ms
+  n_epochs: >-
+    number of acc_quality_epoch rows with day_start_utc_ms <= epoch_start_ms
+    < day_end_utc_ms
+  measures: every derived expression of acc_quality_epoch, on the day sums

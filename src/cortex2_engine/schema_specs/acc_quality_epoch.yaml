@@ -1,0 +1,274 @@
+name: acc_quality_epoch
+version: '1.1'
+description: >-
+  Accelerometer data quality for a single device per UTC epoch [epoch_start_ms,
+  epoch_start_ms + epoch_ms), one row for every epoch that overlaps the window
+  W = [window_start_ms, window_end_ms) of the footer, including empty epochs.
+  Only the portion within W contributes to the metrics. Every column is
+  additive: day and record values are sums, and ratios are calculated after
+  aggregation (see derived). A zero denominator yields NA, not zero. See
+  docs/accelerometer/quality.md, sections 1-5, for time states, run support,
+  gap handling, expected counts, intervals and grid categories. ms_<state> is
+  the in-window time in each of the seven time states, which partition the
+  epoch. Under the footer's gap_carry = none (primary) silence is
+  gap_rate_unknown, so ms_gap_carried, ms_gap_carried_uncertain, their
+  n_native_rows_* columns and native_expected_gap_x1000 are 0; these fields are
+  populated only for the midpoint sensitivity analysis.
+  native_expected_run_x1000 and native_expected_gap_x1000 are run_binned and
+  gap_carried ms times the bin rate in Hz (expected samples x 1000, exact);
+  native_expected_measured is run_binned ms times rate_measured_hz / 1000 (the
+  observed run rate); native_expected_uncertain is run_uncertain and
+  gap_carried_uncertain ms times the nominal rate / 1000 ("estimated from the
+  record"). n_native_rows_<state> count acc_native rows by the state of their
+  timestamp; n_native_valid_binned and n_native_valid_uncertain the valid rows
+  in run_binned and run_uncertain time; n_native_eligible_binned and
+  n_native_eligible_uncertain the feature-eligible rows (segment_id >= 0) in
+  that time; n_native_ambiguous_zero the valid is_ambiguous_zero rows in any
+  state (eligible or not, per the footer's exclude_ambiguous_zero);
+  n_native_batch the is_batch rows; n_invalid_<reason> the rows by
+  invalid_reason; n_invalid_binned_<class> the invalid rows in run_binned time
+  by invalid_class (acc_native). n_valid_intervals counts pairs of consecutive
+  feature-eligible rows of one signal segment at the epoch of the later row;
+  n_intervals_bridging_missing those for which bridges_missing holds, with
+  their total length ms_intervals_bridging_missing. n_grid_expected is the
+  number of 200 ms slots in the epoch inside W, calculated independently of
+  stored rows. n_grid_<category> count acc_grid_5hz rows inside W by provenance
+  category (acc_grid_5hz derived provenance 3-7);
+  n_grid_filtered_supported_weighted the filtered_supported rows with
+  filter_gap_weight > 0; filter_gap_weight_sum sums filter_gap_weight over
+  category 6; n_grid_unavailable the missing slots inside segments with a
+  grid_unavailable_reason (part of missing, provenance 8). Produced by
+  cortex2_engine.accelerometer.quality.quality_tables.
+required:
+  epoch_start_ms: int64
+  ms_multi_source: int32
+  ms_run_binned: int32
+  ms_run_uncertain: int32
+  ms_run_rate_unknown: int32
+  ms_gap_carried: int32
+  ms_gap_carried_uncertain: int32
+  ms_gap_rate_unknown: int32
+  n_native_rows_multi_source: int32
+  n_native_rows_run_binned: int32
+  n_native_rows_run_uncertain: int32
+  n_native_rows_run_rate_unknown: int32
+  n_native_rows_gap_carried: int32
+  n_native_rows_gap_carried_uncertain: int32
+  n_native_rows_gap_rate_unknown: int32
+  n_native_valid_binned: int32
+  n_native_valid_uncertain: int32
+  n_native_eligible_binned: int32
+  n_native_eligible_uncertain: int32
+  n_native_ambiguous_zero: int32
+  n_native_batch: int32
+  n_invalid_multi_source: int32
+  n_invalid_source_ambiguous: int32
+  n_invalid_batch_timing: int32
+  n_invalid_non_finite: int32
+  n_invalid_unit_conflict: int32
+  n_invalid_unit_unknown: int32
+  n_invalid_out_of_range: int32
+  n_invalid_binned_source: int32
+  n_invalid_binned_unavailable: int32
+  n_invalid_binned_confirmed_invalid: int32
+  n_valid_intervals: int32
+  n_intervals_bridging_missing: int32
+  ms_intervals_bridging_missing: int32
+  n_grid_expected: int32
+  n_grid_slot_assigned: int32
+  n_grid_interp_supported: int32
+  n_grid_interp_gap_filled: int32
+  n_grid_filtered_supported: int32
+  n_grid_filtered_supported_weighted: int32
+  n_grid_filtered_gap_filled: int32
+  n_grid_filter_edge: int32
+  n_grid_unavailable: int32
+  native_expected_run_x1000: int64
+  native_expected_gap_x1000: int64
+  native_expected_measured: float64
+  native_expected_uncertain: float64
+  filter_gap_weight_sum: float64
+optional: {}
+nullable: []
+increasing: epoch_start_ms
+constraints:
+  ms_multi_source: {min: 0}
+  ms_run_binned: {min: 0}
+  ms_run_uncertain: {min: 0}
+  ms_run_rate_unknown: {min: 0}
+  ms_gap_carried: {min: 0}
+  ms_gap_carried_uncertain: {min: 0}
+  ms_gap_rate_unknown: {min: 0}
+  n_native_rows_multi_source: {min: 0}
+  n_native_rows_run_binned: {min: 0}
+  n_native_rows_run_uncertain: {min: 0}
+  n_native_rows_run_rate_unknown: {min: 0}
+  n_native_rows_gap_carried: {min: 0}
+  n_native_rows_gap_carried_uncertain: {min: 0}
+  n_native_rows_gap_rate_unknown: {min: 0}
+  n_native_valid_binned: {min: 0}
+  n_native_valid_uncertain: {min: 0}
+  n_native_eligible_binned: {min: 0}
+  n_native_eligible_uncertain: {min: 0}
+  n_native_ambiguous_zero: {min: 0}
+  n_native_batch: {min: 0}
+  n_invalid_multi_source: {min: 0}
+  n_invalid_source_ambiguous: {min: 0}
+  n_invalid_batch_timing: {min: 0}
+  n_invalid_non_finite: {min: 0}
+  n_invalid_unit_conflict: {min: 0}
+  n_invalid_unit_unknown: {min: 0}
+  n_invalid_out_of_range: {min: 0}
+  n_invalid_binned_source: {min: 0}
+  n_invalid_binned_unavailable: {min: 0}
+  n_invalid_binned_confirmed_invalid: {min: 0}
+  n_valid_intervals: {min: 0}
+  n_intervals_bridging_missing: {min: 0}
+  ms_intervals_bridging_missing: {min: 0}
+  n_grid_expected: {min: 0}
+  n_grid_slot_assigned: {min: 0}
+  n_grid_interp_supported: {min: 0}
+  n_grid_interp_gap_filled: {min: 0}
+  n_grid_filtered_supported: {min: 0}
+  n_grid_filtered_supported_weighted: {min: 0}
+  n_grid_filtered_gap_filled: {min: 0}
+  n_grid_filter_edge: {min: 0}
+  n_grid_unavailable: {min: 0}
+  native_expected_run_x1000: {min: 0}
+  native_expected_gap_x1000: {min: 0}
+  native_expected_measured: {min: 0}
+  native_expected_uncertain: {min: 0}
+  filter_gap_weight_sum: {min: 0}
+# Every expression holds for an epoch, a day (acc_quality_day) and the record
+# (column sums of this table); NA when the denominator is 0. f is the footer's
+# expected_rate_hz; "verified" means its expected_rate_provenance is
+# verified_protocol or verified_device. Names and hierarchy levels:
+# docs/accelerometer/quality.md sections 3-4.
+derived:
+  ms_in_window: sum of the seven ms_* columns (the epoch's length inside W)
+  is_partial_epoch: ms_in_window < epoch_ms (footer)
+  Xm: >-
+    native_expected_measured (run_binned time at each run's measured rate,
+    level 3)
+  Xr: native_expected_run_x1000 / 1000 (run_binned time at the rate bin)
+  Xg: >-
+    native_expected_gap_x1000 / 1000 (carried silence; 0 unless the footer's
+    gap_carry is midpoint)
+  n_native_rows: sum of the seven n_native_rows_* columns
+  n_native_invalid: sum of the seven n_invalid_<reason> columns
+  n_native_valid: n_native_rows - n_native_invalid (ambiguous zeros included)
+  n_native_eligible: >-
+    n_native_valid - n_native_ambiguous_zero when the footer's
+    exclude_ambiguous_zero is true, else n_native_valid
+  invalid_class: >-
+    n_invalid_source = multi_source + source_ambiguous + batch_timing;
+    n_invalid_unavailable = unit_conflict + unit_unknown;
+    n_invalid_confirmed_invalid = non_finite + out_of_range (an ambiguous
+    zero is valid, so it has no invalid class)
+  native_completeness_rate_known: >-
+    n_native_valid_binned / Xm, native completeness within rate-known
+    recording intervals (headline 1; level 3, the observed run rate).
+    Conditional: always shown beside rate_known_share and
+    canonical_coverage, never as whole-window completeness
+  feature_eligible_completeness_rate_known: >-
+    n_native_eligible_binned / Xm, always shown beside
+    native_completeness_rate_known
+  native_recording_completeness_rate_known: >-
+    n_native_rows_run_binned / Xm, valid or not
+  native_completeness_rate_bin: >-
+    n_native_valid_binned / Xr, labelled "relative to the nominal rate bin
+    (inferred, level 4)"; shown with shortfall_clock beside it
+  feature_eligible_completeness_rate_bin: n_native_eligible_binned / Xr, same label
+  native_completeness_verified: >-
+    n_native_valid / (ms_in_window x f / 1000), headline 2, only when
+    verified, else NA
+  feature_eligible_completeness_verified: >-
+    n_native_eligible / (ms_in_window x f / 1000), same condition
+  native_completeness_assumed: >-
+    n_native_valid / (ms_in_window x f / 1000), headline 3, labelled
+    "estimated, assumed rate", only when the provenance is assumed, else NA
+  feature_eligible_completeness_assumed: >-
+    n_native_eligible / (ms_in_window x f / 1000), same condition and label
+  sample_shortfall: >-
+    Xm - n_native_valid_binned (samples, signed: a surplus is negative) =
+    shortfall_delivery + shortfall_invalid
+  sample_shortfall_rate_bin: >-
+    Xr - n_native_valid_binned = shortfall_clock + sample_shortfall
+  shortfall_clock: >-
+    Xr - Xm (a slow or fast clock against the bin; offsets under about
+    0.5 ms per period are not resolved and read as delivery shortfall)
+  shortfall_delivery: Xm - n_native_rows_run_binned
+  shortfall_invalid: >-
+    n_native_rows_run_binned - n_native_valid_binned, the sum of the three
+    n_invalid_binned_<class> columns (batch rows whose values pass every
+    check are in source, never in an invalid-value class)
+  shortfall_ambiguous_zero: >-
+    n_native_valid_binned - n_native_eligible_binned, the valid ambiguous
+    zeros in run_binned time left out of features (0 when the footer's
+    exclude_ambiguous_zero is false)
+  sample_shortfall_eligible: >-
+    sample_shortfall + shortfall_ambiguous_zero = Xm -
+    n_native_eligible_binned
+  rate_deviation: (Xm - Xr) / Xr, time-weighted
+  native_completeness_rate_uncertain: >-
+    n_native_valid_uncertain / native_expected_uncertain, labelled
+    "estimated from the record" (level 4); never pooled with the
+    rate-known measures
+  feature_eligible_completeness_rate_uncertain: >-
+    n_native_eligible_uncertain / native_expected_uncertain, same label
+  canonical_coverage: >-
+    n_grid_supported / n_grid_expected, headline 4: canonical
+    observation-supported coverage over the whole window; gap-filled slots
+    never count as observed
+  observed_rate_share: ms_run_binned / ms_in_window (level 3 only)
+  rate_known_share: >-
+    headline 5: 1 when verified (levels 1-2 cover the window), else
+    observed_rate_share
+  ms_rate_unobserved: ms_in_window - ms_run_binned
+  ms_rate_unknown: >-
+    headline 6: ms_run_rate_unknown + ms_gap_rate_unknown, or 0 when
+    verified
+  ms_rate_uncertain: ms_run_uncertain + ms_gap_carried_uncertain (level 4)
+  ms_silence: >-
+    ms_gap_carried + ms_gap_carried_uncertain + ms_gap_rate_unknown, the
+    same under both gap policies
+  ms_grid_missing: n_grid_missing x 200, headline 7 (missing duration)
+  ms_grid_unavailable: n_grid_unavailable x 200, part of ms_grid_missing
+  state_share: each ms_* / ms_in_window
+  observed_rate_hz: >-
+    (n_native_rows_run_binned + n_native_rows_run_uncertain) x 1000 /
+    (ms_run_binned + ms_run_uncertain); weighted by run time when pooled
+  native_completeness_midpoint_carry: >-
+    n_native_valid_binned / (Xr + Xg), sensitivity only: NA unless the
+    footer's gap_carry is midpoint
+  native_recording_completeness_midpoint_carry: >-
+    (n_native_rows_run_binned + n_native_rows_gap_carried) / (Xr + Xg), same
+    condition
+  rate_known_share_midpoint_carry: >-
+    (ms_run_binned + ms_gap_carried) / ms_in_window, same condition
+  shortfall_carried_gap: >-
+    Xg, same condition; of it n_native_rows_gap_carried rows were delivered
+    off the rate timeline
+  n_grid_supported: >-
+    n_grid_slot_assigned + n_grid_interp_supported + n_grid_filtered_supported
+  n_grid_gap_filled: n_grid_interp_gap_filled + n_grid_filtered_gap_filled
+  n_grid_present: n_grid_supported + n_grid_gap_filled + n_grid_filter_edge
+  n_grid_missing: n_grid_expected - n_grid_present (provenance 8)
+  grid_fractions: >-
+    n_grid_supported, n_grid_gap_filled, n_grid_filter_edge and
+    n_grid_missing over n_grid_expected sum to 1; valid-grid fraction is
+    (n_grid_supported + n_grid_gap_filled) / n_grid_expected
+  grid_unavailable_share: n_grid_unavailable / n_grid_expected (part of missing)
+  mean_filter_gap_weight: >-
+    filter_gap_weight_sum / (n_grid_filtered_supported +
+    n_grid_filtered_gap_filled): the mean share of absolute filter taps on
+    bridged working samples
+  invalid_share: each n_invalid_<reason>, n_native_batch / n_native_rows
+  intervals_bridging_missing_share: >-
+    n_intervals_bridging_missing / n_valid_intervals (intervals between
+    feature-eligible rows)
+  provenance_categories: >-
+    1 and 2 are acc_native rows; 3 n_grid_slot_assigned; 4
+    n_grid_interp_supported; 5 n_grid_interp_gap_filled; 6
+    n_grid_filtered_supported + n_grid_filtered_gap_filled; 7
+    n_grid_filter_edge; 8 n_grid_missing (of which n_grid_unavailable)

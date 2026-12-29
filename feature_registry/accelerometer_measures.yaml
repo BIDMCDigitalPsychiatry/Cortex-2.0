@@ -1,0 +1,373 @@
+# Accelerometer study measures: the registry extension of the unified 5 Hz
+# workflow (cortex2_engine.accelerometer.study). Kept apart from features.yaml
+# so the shared registry stays unchanged; same entry layout. Ids and units are
+# checked against the code by tests/test_accelerometer_study.py.
+# Full definitions: docs/accelerometer/intensity.md and study_pipeline.md.
+
+features:
+  acc_original_jerk:
+    display_name: Original Jerk
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: g/s
+    native: true
+    personalized: false
+    measure_id: original_jerk
+    reporting_default: true
+    role: reporting_replay
+    definition: Historical LAMP jerk replayed on delivered rows, the study's 'original' field.
+    formula: mean over pairs of 1000 * ||a_i - a_(i-1)|| / dt_ms; first row of each timestamp
+      kept; pairs with 0 < dt < 500 ms, a finite step and one unit scale; pair assigned to
+      the epoch of its later timestamp
+    inputs: delivered rows; unit scale by UTC day from preprocessing
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: pairs (n_used); short pairs (dt < 150 ms) counted in n_short_pairs
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.original_jerk
+    limitations: Runs before validity checks, so rows that preprocessing excludes still enter.
+      Equal pair weights make it sensitive to short intervals.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_vector_magnitude_native_5hz:
+    display_name: Vector Magnitude
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: g
+    native: true
+    personalized: false
+    measure_id: vector_magnitude_native_5hz
+    reporting_default: true
+    role: primary
+    definition: Mean vector magnitude including gravity.
+    formula: mean(sqrt(x^2 + y^2 + z^2)) in g
+    inputs: eligible native rows
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: native rows (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.vector_magnitude_native_5hz
+    limitations: Includes gravity; near 1 g at rest. A scale check as much as an intensity
+      measure.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_enmo_native_5hz:
+    display_name: ENMO
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: mg
+    native: true
+    personalized: false
+    measure_id: enmo_native_5hz
+    reporting_default: true
+    role: primary
+    definition: Euclidean norm minus one, truncated at zero.
+    formula: 1000 * mean(max(r - 1, 0)) in mg
+    inputs: eligible native rows
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: native rows (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.enmo_native_5hz
+    limitations: Sensitive to offset and gain; no calibration is applied.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_mad_uniform_5hz:
+    display_name: MAD
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: mg
+    native: false
+    personalized: false
+    measure_id: mad_uniform_5hz
+    reporting_default: true
+    role: secondary
+    definition: Mean amplitude deviation of the vector magnitude on the uniform 5 Hz grid.
+    formula: 1000 * mean(|r - mean(r)|) within the epoch, in mg
+    inputs: supported 5 Hz grid slots
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: grid slots (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.mad_uniform_5hz
+    limitations: Defined within a whole epoch; never prorated to part of one.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_jerk_lamp_native_5hz:
+    display_name: Processed LAMP Jerk
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: g/s
+    native: true
+    personalized: false
+    measure_id: jerk_lamp_native_5hz
+    reporting_default: false
+    role: historical
+    definition: 'LAMP jerk on processed native rows. Not the replay: preprocessing has removed
+      invalid rows and split segments.'
+    formula: mean(d / dt) in g/s for 0 < dt < 0.5 s, pairs within a segment
+    inputs: eligible native rows
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: pairs (n_used), pair_ms
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.jerk_lamp_native_5hz
+    limitations: Differs from original_jerk wherever preprocessing excludes a row or resolves
+      a same-time conflict.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_jerk_native_5hz:
+    display_name: Weighted Jerk
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: g/s
+    native: true
+    personalized: false
+    measure_id: jerk_native_5hz
+    reporting_default: false
+    role: primary
+    definition: Duration-weighted jerk on processed native rows.
+    formula: sum(d) / sum(dt) in g/s over pairs 150 to 250 ms apart, within a segment
+    inputs: eligible native rows
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: pairs (n_used), pair_ms
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.jerk_native_5hz
+    limitations: Not one of the four reporting measures; request it by id.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_enmo_uniform_5hz:
+    display_name: Uniform ENMO
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: mg
+    native: false
+    personalized: false
+    measure_id: enmo_uniform_5hz
+    reporting_default: false
+    role: sensitivity
+    definition: ENMO on supported grid slots.
+    formula: 1000 * mean(max(r - 1, 0)) in mg
+    inputs: supported 5 Hz grid slots
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: grid slots (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.enmo_uniform_5hz
+    limitations: Sensitivity variant of enmo_native_5hz.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_hpfvm_uniform_5hz:
+    display_name: HPFVM
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: mg
+    native: false
+    personalized: false
+    measure_id: hpfvm_uniform_5hz
+    reporting_default: false
+    role: primary
+    definition: High-pass filtered vector magnitude on the grid.
+    formula: see docs/accelerometer/intensity.md
+    inputs: supported 5 Hz grid slots
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: grid slots (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.hpfvm_uniform_5hz
+    limitations: Filter edges are excluded and counted.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_sma_dynamic_uniform_5hz:
+    display_name: Dynamic SMA
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: mg
+    native: false
+    personalized: false
+    measure_id: sma_dynamic_uniform_5hz
+    reporting_default: false
+    role: primary
+    definition: Signal magnitude area of the dynamic component on the grid.
+    formula: see docs/accelerometer/intensity.md
+    inputs: supported 5 Hz grid slots
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: grid slots (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.sma_dynamic_uniform_5hz
+    limitations: Filter edges are excluded and counted.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_jerk_all_pairs_native_5hz:
+    display_name: All-pair Jerk
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: g/s
+    native: true
+    personalized: false
+    measure_id: jerk_all_pairs_native_5hz
+    reporting_default: false
+    role: sensitivity
+    definition: Duration-weighted jerk over all adjacent eligible pairs.
+    formula: sum(d) / sum(dt) in g/s over all adjacent eligible pairs in a segment
+    inputs: eligible native rows
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: pairs (n_used), pair_ms
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.jerk_all_pairs_native_5hz
+    limitations: Sensitivity variant of jerk_native_5hz.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_mad_native_5hz:
+    display_name: Native MAD
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: mg
+    native: true
+    personalized: false
+    measure_id: mad_native_5hz
+    reporting_default: false
+    role: sensitivity
+    definition: Mean amplitude deviation on eligible native rows.
+    formula: 1000 * mean(|r - mean(r)|) in mg
+    inputs: eligible native rows
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: native rows (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.mad_native_5hz
+    limitations: Sensitivity variant of mad_uniform_5hz.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
+  acc_sma_demeaned_uniform_5hz:
+    display_name: Demeaned SMA
+    category: physical_activity
+    source_stream: accelerometer
+    engine: cortex2
+    unit: mg
+    native: false
+    personalized: false
+    measure_id: sma_demeaned_uniform_5hz
+    reporting_default: false
+    role: sensitivity
+    definition: Signal magnitude area after removing each axis's epoch mean.
+    formula: see docs/accelerometer/intensity.md
+    inputs: supported 5 Hz grid slots
+    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
+      windows as equal-epoch means
+    denominator: grid slots (n_used)
+    missing_values: NaN with a reason when the epoch has no usable input; a window without
+      an available epoch is missing with a reason. A measured zero stays zero.
+    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
+      summaries (eligibility_epoch, eligibility_<resolution>).
+    stage: features.sma_demeaned_uniform_5hz
+    limitations: Sensitivity variant of sma_dynamic_uniform_5hz.
+    columns:
+    - value
+    - n_used
+    - pair_ms
+    - n_short_pairs
+    - availability
+    - reason
