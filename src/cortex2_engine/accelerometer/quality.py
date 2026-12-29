@@ -1146,3 +1146,61 @@ def _codes(series: pd.Series, words: tuple[str, ...]) -> np.ndarray:
         return codes
     lut = np.array([words.index(c) for c in cats] + [-1], dtype=np.int8)
     return lut[codes]
+
+
+def acc_missingness(quality_epochs: pd.DataFrame) -> pd.DataFrame:
+    """Summarize the grid and native evidence in each ordered quality epoch.
+
+    Pass the complete epochs table for one record. Count interruptions once
+    at the first empty epoch after a nonempty epoch. The first epoch can
+    already be empty, in which case the start of that gap is unknown.
+    """
+    e = quality_epochs
+    t = e["epoch_start_ms"]
+    if not t.is_monotonic_increasing or not t.is_unique:
+        raise ValueError("Pass ordered, unique quality epochs for one record")
+    rows = sum(e[f"n_native_rows_{state}"] for state in TIME_STATES)
+    invalid = sum(e[f"n_invalid_{reason}"] for reason in INVALID_REASONS)
+    expected = e["n_grid_expected"]
+    supported = (
+        e.n_grid_slot_assigned + e.n_grid_interp_supported + e.n_grid_filtered_supported
+    )
+    filled = e.n_grid_interp_gap_filled + e.n_grid_filtered_gap_filled
+    missing = expected - supported - filled - e.n_grid_filter_edge
+    empty = (expected > 0) & (missing == expected)
+    states = (
+        "outside_grid",
+        "complete",
+        "partial",
+        "unsupported",
+        "no_samples",
+        "invalid_only",
+        "valid_without_grid",
+    )
+    code = np.select(
+        [
+            expected == 0,
+            supported == expected,
+            supported > 0,
+            ~empty,
+            rows == 0,
+            rows == invalid,
+        ],
+        list(range(6)),
+        default=6,
+    )
+    out = pd.DataFrame(
+        {
+            "epoch_start_ms": t,
+            "state": pd.Categorical.from_codes(code, states),
+            "n_expected": expected,
+            "n_supported": supported,
+            "n_gap_filled": filled,
+            "n_filter_edge": e.n_grid_filter_edge,
+            "n_missing": missing,
+            "coverage": supported / expected.where(expected > 0),
+            "empty_onset": empty & (missing < expected).shift(fill_value=False),
+        }
+    )
+    out.attrs.update(e.attrs)
+    return out

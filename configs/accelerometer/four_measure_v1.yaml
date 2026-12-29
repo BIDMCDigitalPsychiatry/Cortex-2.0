@@ -1,0 +1,80 @@
+# Unified 5 Hz accelerometer workflow: the four reporting measures.
+#
+# Use from a study file:   accelerometer: <path to this file>
+# Every threshold below is a study decision. Sources and status are in
+# docs/accelerometer/study_pipeline.md ("Thresholds").
+
+accelerometer:
+  profile: four_measure
+  profile_version: "1"
+
+  measures:
+    - original_jerk                  # Original Jerk, g/s (historical replay)
+    - vector_magnitude_native_5hz    # Vector Magnitude, g
+    - enmo_native_5hz                # ENMO, mg
+    - mad_uniform_5hz                # MAD, mg
+
+  ingestion:
+    device_column: device_id         # absent column -> device "unknown"
+    unit_column: unit                # absent column -> unit "unknown"
+    sampling_hz_column: sampling_hz
+    use_declared_columns: true
+    unreadable_files: skip_and_report
+    chunk_rows: 1000000
+
+  signal:
+    block_policy: episode            # one call over the episode window
+    max_gap_ms: 1000                 # package default
+    support_period_factor: 1.5       # package default
+    range_fallback_g: 16.0           # package default
+    exclude_batch: true
+    exclude_ambiguous_zero: true
+    include_gap_filled: false
+    gap_carry: none
+
+  time:
+    day_start: "04:00"               # local study day boundary
+    study_dates: local_days
+    end_date_inclusive: true
+    resolutions: [hour, day, study]
+
+  eligibility:
+    # One mask per measure.
+    per_feature_v1:
+      kind: per_feature
+      rule_version: "1"
+      measures: [original_jerk, vector_magnitude_native_5hz, enmo_native_5hz, mad_uniform_5hz]
+      require_full_epoch: true
+      require_binned_rate: true
+      exclude_other_rate: true
+      min_slot_coverage: 0.9         # grid measures only (MAD)
+      slot_coverage_scope: grid_measures
+      min_n_used:                    # 45 of 50 expected inputs per 10 s
+        original_jerk: 45
+        vector_magnitude_native_5hz: 45
+        enmo_native_5hz: 45
+    # One mask: all four measures eligible in the same epoch.
+    four_measure_common_v1:
+      kind: common
+      rule_version: "1"
+      measures: [original_jerk, vector_magnitude_native_5hz, enmo_native_5hz, mad_uniform_5hz]
+      require_full_epoch: true
+      require_binned_rate: true
+      exclude_other_rate: true
+      min_slot_coverage: 0.9
+      slot_coverage_scope: grid_measures
+      min_n_used:
+        original_jerk: 45
+        vector_magnitude_native_5hz: 45
+        enmo_native_5hz: 45
+
+  # Optional context. It never changes a measure. Remove the key to skip it.
+  context:
+    streams: [screen]
+    screen_policy: explicit_screen_off   # a lock alone never counts as off
+    threshold_g_s: 0.5
+
+  computation:
+    workers: 1
+    max_rows_per_block: 6000000
+    memory_fraction: 0.5             # of physical memory, all workers

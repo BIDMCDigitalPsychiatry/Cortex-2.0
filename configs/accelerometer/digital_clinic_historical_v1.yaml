@@ -1,0 +1,76 @@
+# Reproducibility profile of the Digital Clinic intensity study.
+#
+# It repeats the study's block policy and its all-twelve-field epoch mask so
+# that earlier results can be recomputed. It is not the recommended default:
+# use four_measure_v1.yaml for new work. Sources: the study's extraction and
+# longitudinal scripts; see docs/accelerometer/study_pipeline.md.
+
+accelerometer:
+  profile: digital_clinic_historical
+  profile_version: "1"
+
+  measures:
+    - original_jerk
+    - jerk_lamp_native_5hz
+    - jerk_native_5hz
+    - vector_magnitude_native_5hz
+    - enmo_native_5hz
+    - mad_uniform_5hz
+    - hpfvm_uniform_5hz
+    - sma_dynamic_uniform_5hz
+    - jerk_all_pairs_native_5hz
+    - enmo_uniform_5hz
+    - mad_native_5hz
+    - sma_demeaned_uniform_5hz
+
+  ingestion:
+    use_declared_columns: false      # the study passed unit "unknown"
+
+  signal:
+    # Per UTC day: exact replays dropped, rows stably sorted, sub-day blocks of
+    # whole hours above 520,000 rows, a window inferred from each block.
+    block_policy: historical_utc_day
+    historical_max_block_rows: 520000
+
+  time:
+    day_start: "04:00"
+    study_dates: local_days
+    resolutions: [hour, day, study, window]
+
+  eligibility:
+    # The study's epoch mask: all twelve fields present and supported.
+    digital_clinic_all12_v1:
+      kind: common
+      rule_version: "1"
+      measures: &all12
+        - original_jerk
+        - jerk_lamp_native_5hz
+        - jerk_native_5hz
+        - vector_magnitude_native_5hz
+        - enmo_native_5hz
+        - mad_uniform_5hz
+        - hpfvm_uniform_5hz
+        - sma_dynamic_uniform_5hz
+        - jerk_all_pairs_native_5hz
+        - enmo_uniform_5hz
+        - mad_native_5hz
+        - sma_demeaned_uniform_5hz
+      require_full_epoch: true
+      require_binned_rate: true
+      exclude_other_rate: true
+      min_slot_coverage: 0.9
+      slot_coverage_scope: all
+      min_pair_ms: {jerk_native_5hz: 9000}
+      min_n_used: {sma_dynamic_uniform_5hz: 45, hpfvm_uniform_5hz: 45}
+    # The study's strict mask.
+    digital_clinic_all12_strict_v1:
+      kind: common
+      rule_version: "1"
+      measures: *all12
+      require_full_epoch: true
+      require_binned_rate: true
+      exclude_other_rate: true
+      min_slot_coverage: 1.0
+      slot_coverage_scope: all
+      min_pair_ms: {jerk_native_5hz: 10000}
+      min_n_used: {sma_dynamic_uniform_5hz: 50, hpfvm_uniform_5hz: 50}

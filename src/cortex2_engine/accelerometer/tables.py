@@ -4,7 +4,8 @@ A schema is a YAML file in ``schema_specs/``, loaded by
 :func:`cortex2_engine.canonical.schemas.load_schema`, with the canonical schema keys
 (``name``, ``version``, ``description``, ``required``, ``optional``,
 ``constraints``) plus ``nullable`` (columns that may hold nulls), ``allowed``
-(the allowed values of a categorical column) and ``increasing`` (the one column
+(the allowed values of a categorical column), ``allowed_patterns``
+(additional full matches for rate-dependent category names) and ``increasing`` (the one column
 that must be strictly increasing). ``required`` and ``optional`` map each column to its
 exact pandas dtype name, for example ``int64``, ``float32``, ``bool``,
 ``category``, ``Int64`` or ``boolean``. Run metadata travels in one Parquet
@@ -23,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -83,6 +85,9 @@ def check_table(df: pd.DataFrame, schema: Mapping[str, Any]) -> None:
     for col, words in (schema.get("allowed") or {}).items():
         if col in df.columns and isinstance(df[col].dtype, pd.CategoricalDtype):
             extra = set(df[col].cat.categories) - set(words)
+            pattern = schema.get("allowed_patterns", {}).get(col)
+            if pattern:
+                extra = {v for v in extra if not re.fullmatch(pattern, str(v))}
             if extra:
                 problems.append(
                     f"{col!r} has words outside the schema: {sorted(extra)}"

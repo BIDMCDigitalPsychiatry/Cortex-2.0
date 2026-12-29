@@ -1,25 +1,11 @@
 # Accelerometer features
 
-This reference describes the equations, units, inputs, eligibility and limitations
-of the accelerometer features: five primary features (jerk, VM, ENMO, HPFVM
-and SMA), MAD as a secondary feature, and their sensitivity variants. Column
-meanings: `src/cortex2_engine/schema_specs/acc_feature_epoch.yaml`;
-measurements: [evidence.md](evidence.md) (Features); decisions (ids such as
-F3): [decisions.md](decisions.md).
+[5 Hz workflow](intensity.md) · [Preprocessing](preprocessing.md) · [Quality](quality.md) · [Evidence](evidence.md)
 
-Definitions version 1.2 (footer `feature_definitions_version`). Every
-measured number below comes from synthetic signals; published values are
-labelled with their source. None is validity evidence, and
-no feature here is calibrated against energy expenditure, activity
-intensity or any label. Published cut-points are not applicable to these
-values (5 Hz band, uncalibrated phones) and are not applied here.
-
-**Roles** (footer `features[name].role`; F14). Primary:
-`jerk_g_s`, `vm_mean_g`, `enmo_native_mg`, `hpfvm_mg` and `sma_dynamic_mg`.
-Secondary: `mad_mg`. Sensitivity: `jerk_all_pairs_g_s`, `enmo_mg`,
-`sma_demeaned_mg` and `mad_native_mg`. A role says how a feature is meant
-to be used here; it is not a validation status, and no feature is
-validated (see the start of this section).
+Definitions version 2.0. Units and roles are stored in `report["features"]`.
+`jerk_lamp_native_5hz` is the historical comparator. The table below lists all roles.
+Measurements in this reference use synthetic signals unless a published source is cited.
+These phone features have no validated activity thresholds or energy calibration.
 
 **Labels.** Each statement of origin is one of:
 
@@ -45,9 +31,10 @@ vertical motion (0.3 g at 1.3 Hz, 5 Hz samples). Every 10 s epoch reads MAD
 (`filter_settling`), limited (`partial`, 27 slots) in the second, and
 191.1 mg after that.
 
-- **Feature extraction.** `feature_tables(pre, grid, quality_report, *,
-  include_gap_filled=False)` computes all ten features (F1). There is no
-  feature selection, no epoch argument and no configuration object.
+- `acc_intensity_features(pre, grid, quality_report, *, features=None, include_gap_filled=False)`
+  takes one name or a sequence. The default computes all eleven. Repeated
+  names produce one output in registry order. Empty or unknown selections raise
+  `ValueError`. See [naming and migration](intensity.md).
 - **Epochs come from quality.** The epoch length and the window are taken
   from `quality_report`: the `report` of `quality_tables`, or the footer of
   its epoch file (`tables.read_table_metadata`). 5 s, 6 s and 10 s tables
@@ -59,14 +46,14 @@ vertical motion (0.3 g at 1.3 Hz, 5 Hz samples). Every 10 s epoch reads MAD
   from cortex2_engine.accelerometer import (
       FEATURE_GRID_COLUMNS,
       FEATURE_NATIVE_COLUMNS,
-      feature_tables,
+      acc_intensity_features,
       read_preprocess_outputs,
   )
   from cortex2_engine.accelerometer.tables import read_table_metadata, write_table
 
   pre, grid = read_preprocess_outputs(paths, native_columns=FEATURE_NATIVE_COLUMNS,
                                       grid_columns=FEATURE_GRID_COLUMNS)
-  f = feature_tables(pre, grid, read_table_metadata(quality_epoch_path))
+  f = acc_intensity_features(pre, grid, read_table_metadata(quality_epoch_path))
   write_table(f.epochs, out_path, "acc_feature_epoch", f.report)
   ```
 
@@ -74,8 +61,7 @@ vertical motion (0.3 g at 1.3 Hz, 5 Hz samples). Every 10 s epoch reads MAD
   quality. The output equals memory mode.
 - **Checks.** The inputs pass `pipeline.check_preprocess_outputs`
   (preprocessing.md, API, Run identity) and the report passes
-  `quality.check_quality_report`; the full list is the `Raises` section of
-  `feature_tables`.
+  `quality.check_quality_report`.
 - **Footer** (`f.report`): the run identity (`IDENTITY_KEYS`,
   `code_version`), `epoch_ms`, `quality_config_hash`,
   `exclude_ambiguous_zero`, `include_gap_filled`, `feature_code_version`,
@@ -84,7 +70,7 @@ vertical motion (0.3 g at 1.3 Hz, 5 Hz samples). Every 10 s epoch reads MAD
   `settling_eps`, `jitter_tol_rel`), `features` (per name: unit, input and role) and
   `feature_config_hash`, the hash of the settings, constants, versions and
   feature list.
-- **Cost.** One chunked pass over the native rows and one over the grid rows
+- **Cost.** At most one chunked pass per representation
   in the window; only the last eligible row (jerk) and the open segment's
   filter state cross a chunk boundary, so the table is bit-identical for any
   chunk size. This step does not sort, deduplicate, convert, resample or
@@ -93,20 +79,21 @@ vertical motion (0.3 g at 1.3 Hz, 5 Hz samples). Every 10 s epoch reads MAD
 ## The features
 
 N is the number of inputs that enter the value (`n_used`). All values are
-per epoch; units are those of the name.
+per epoch. Names here assume a nominal 5 Hz source.
 
 | Name | Role | Input | Unit | Epoch value | Minimum |
 |---|---|---|---|---|---|
-| `jerk_g_s` | primary | native | g/s | Σ‖a_i − a_(i−1)‖ / ΣΔt_i over normal pairs | 1 pair |
-| `vm_mean_g` | primary | native | g | (1/N) Σ r_i, r = √(x² + y² + z²) | 1 row |
-| `mad_mg` | secondary | grid | mg | 1000 (1/N) Σ \|r_i − r̄\| | 2 slots |
-| `enmo_mg` | sensitivity | grid | mg | 1000 (1/N) Σ max(r_i − 1, 0) | 1 slot |
-| `hpfvm_mg` | primary | grid | mg | 1000 (1/N) Σ \|HP(r)_i\| | 1 slot past settling |
-| `sma_dynamic_mg` | primary | grid | mg | 1000 (1/N) Σ_i Σ_k \|a_ik − ĝ_ik\| | 1 slot past settling |
-| `jerk_all_pairs_g_s` | sensitivity | native | g/s | as `jerk_g_s`, over every same-segment pair | 1 pair |
-| `mad_native_mg` | sensitivity | native | mg | as `mad_mg` on native rows | 2 rows |
-| `enmo_native_mg` | primary | native | mg | as `enmo_mg` on native rows | 1 row |
-| `sma_demeaned_mg` | sensitivity | grid | mg | 1000 (1/N) Σ_i Σ_k \|a_ik − ā_k\| | 2 slots |
+| `jerk_lamp_native_5hz` | historical | native | g/s | mean of ‖Δa‖ / Δt for 0 < Δt < 0.5 s within segments | 1 pair |
+| `jerk_native_5hz` | primary | native | g/s | Σ‖a_i − a_(i−1)‖ / ΣΔt_i over normal pairs | 1 pair |
+| `vector_magnitude_native_5hz` | primary | native | g | (1/N) Σ r_i, r = √(x² + y² + z²) | 1 row |
+| `mad_uniform_5hz` | secondary | grid | mg | 1000 (1/N) Σ \|r_i − r̄\| | 2 slots |
+| `enmo_uniform_5hz` | sensitivity | grid | mg | 1000 (1/N) Σ max(r_i − 1, 0) | 1 slot |
+| `hpfvm_uniform_5hz` | primary | grid | mg | 1000 (1/N) Σ \|HP(r)_i\| | 1 slot past settling |
+| `sma_dynamic_uniform_5hz` | primary | grid | mg | 1000 (1/N) Σ_i Σ_k \|a_ik − ĝ_ik\| | 1 slot past settling |
+| `jerk_all_pairs_native_5hz` | sensitivity | native | g/s | as `jerk_native_5hz`, over every same-segment pair | 1 pair |
+| `mad_native_5hz` | sensitivity | native | mg | as `mad_uniform_5hz` on native rows | 2 rows |
+| `enmo_native_5hz` | primary | native | mg | as `enmo_uniform_5hz` on native rows | 1 row |
+| `sma_demeaned_uniform_5hz` | sensitivity | grid | mg | 1000 (1/N) Σ_i Σ_k \|a_ik − ā_k\| | 2 slots |
 
 Here k runs over the three axes, r̄ and ā_k are means over the epoch's used
 inputs, and 1 in ENMO is 1 g. The minimum N is mathematical (MAD of one
@@ -170,14 +157,14 @@ Variants evaluated and not shipped, with their reasons, are listed in
   each would turn a few mg in rare epochs into missing values. Numbers:
   [evidence.md](evidence.md), "Gap-filled slots: indirect influence".
 - **VM once.** VM is computed once per representation and chunk and shared:
-  native VM by `vm_mean_g`, `mad_native_mg` and `enmo_native_mg`; grid VM by
-  `mad_mg`, `enmo_mg` and `hpfvm_mg`. VM is never stored.
+  native VM by `vector_magnitude_native_5hz`, `mad_native_5hz` and `enmo_native_5hz`; grid VM by
+  `mad_uniform_5hz`, `enmo_uniform_5hz` and `hpfvm_uniform_5hz`. VM is never stored.
 - **Representation by feature.** Jerk never uses the grid (no interpolated
   value or invented timestamp enters it). VM is native (the published
   per-sample quantity). HPFVM, SMA, MAD (secondary) and the sensitivity
-  variant `enmo_mg` use the grid: their values share one 200 ms time base
+  variant `enmo_uniform_5hz` use the grid: their values share one 200 ms time base
   at every source rate, but not one frequency response, noise floor or
-  sampling phase. ENMO's primary is native (`enmo_native_mg`); native MAD is
+  sampling phase. ENMO's primary is native (`enmo_native_5hz`); native MAD is
   a sensitivity variant. Section "Rate, sampling and comparability".
 
 ### Epochs
@@ -189,10 +176,10 @@ grid slot never straddles two epochs. A native row belongs to the epoch of
 its timestamp, a grid slot to the epoch of its slot time, and a jerk pair to
 the epoch of its later row (as quality counts intervals, quality.md 4).
 
-**Aggregating epochs.** `value × n_used` (means) and
-`value × pair_ms / 1000` (jerk) are additive numerators, so the value over a
+**Aggregating epochs.** `value × n_used` (means, including LAMP) and
+`value × pair_ms / 1000` (time-weighted jerk) are additive numerators, so the value over a
 union of epochs (5 s to 10 s, or a day) is exact for every feature except
-`mad_mg`, `mad_native_mg` and `sma_demeaned_mg`, whose epoch mean depends on
+`mad_uniform_5hz`, `mad_native_5hz` and `sma_demeaned_uniform_5hz`, whose epoch mean depends on
 the epoch. Those three are recomputed per epoch length, never averaged.
 Filter outputs do not depend on E. There is no feature day table and no
 daily threshold.
@@ -214,13 +201,13 @@ minimum.
 | `no_rows` | No native row of any kind in the epoch (and, for grid features, no grid row either). | all |
 | `ambiguous_zero_only` | At least one valid native row, and every valid row is an excluded ambiguous zero. | all |
 | `no_eligible_rows` | Rows exist but none is feature-eligible for another cause (invalid, source, batch timing). | all |
-| `rate_unknown` | Eligible rows exist, but only in segments with no nominal rate. | `jerk_g_s` |
-| `no_pairs` | No qualifying pair. | both jerks |
+| `rate_unknown` | Eligible rows exist, but only in segments with no nominal rate. | `jerk_native_5hz` |
+| `no_pairs` | No qualifying pair. | all jerk variants |
 | `no_grid_rows` | Eligible native rows but no grid row; quality's `segments.grid_unavailable_reason` gives the cause (`rate_unknown`, `rate_below_slot_band`, `empty_span`). | grid features |
 | `filter_edge` | Grid rows, none valid (anti-alias edge). | grid features |
 | `gap_filled_only` | Valid slots, all gap-filled (default mode only). | grid features |
-| `filter_settling` | Used slots, none past the settling zone of its segment (this includes segments too short ever to settle). | `hpfvm_mg`, `sma_dynamic_mg` |
-| `too_few_samples` | N = 1. | `mad_mg`, `mad_native_mg`, `sma_demeaned_mg` |
+| `filter_settling` | Used slots, none past the settling zone of its segment (this includes segments too short ever to settle). | `hpfvm_uniform_5hz`, `sma_dynamic_uniform_5hz` |
+| `too_few_samples` | N = 1. | `mad_uniform_5hz`, `mad_native_5hz`, `sma_demeaned_uniform_5hz` |
 
 Native features take `no_rows`, `ambiguous_zero_only`, `no_eligible_rows`,
 then their own cause. Grid features with no grid row take the native causes
@@ -238,7 +225,7 @@ columns for the full picture.
 
 | Reason | When | Features |
 |---|---|---|
-| `rate_uncertain` | Some input comes from a run of the uncertain class (quality.md 2; `quality.run_class`): a normal jerk pair judged against a level-4 nominal rate, or a used grid slot of a grid built from one. | `jerk_g_s`, grid features |
+| `rate_uncertain` | Some input comes from a run of the uncertain class (quality.md 2; `quality.run_class`): a normal jerk pair judged against a level-4 nominal rate, or a used grid slot of a grid built from one. | `jerk_native_5hz`, grid features |
 | `gap_filled` | Gap-filled valid slots among the feature's candidate slots (past settling, for the filtered features): excluded from the mean in the default mode but filter input, or averaged under `include_gap_filled`. | grid features |
 | `partial` | Fewer valid candidate slots than the epoch's expected slots `ceil(b / 200) − ceil(a / 200)` for `[a, b)` = epoch ∩ W (quality.md 5). Settling slots count as missing. | grid features |
 
@@ -246,18 +233,18 @@ columns for the full picture.
   the joined quality columns for the others.
 - **Native `available` means computable, never covered.** For native
   features, `available` means computable from at least one eligible row
-  (two for `mad_native_mg`, one pair for jerk). It says nothing about
+  (two for `mad_native_5hz`, one pair for jerk). It says nothing about
   coverage: a 10 s epoch with 5 rows is `available`. Judge coverage from
   the joined quality row (the example in section "Relation to the quality
   tables"). Grid `partial` and native `available` are not comparable
-  labels. `jerk_g_s` is limited only by `rate_uncertain`;
-  `jerk_all_pairs_g_s` needs no rate and is never limited.
+  labels. `jerk_native_5hz` is limited only by `rate_uncertain`;
+  `jerk_all_pairs_native_5hz` needs no rate and is never limited.
 - **Computability is not reliability.** No coverage, count or duration
   threshold is applied anywhere. An epoch with two slots is `available` or
   `limited`; users decide eligibility from `n_used`, `n_gap_filled`,
   `pair_ms` and the joined quality columns.
 - **Rate uncertainty never removes a magnitude feature** (table below):
-  native magnitudes exist in every run class, `jerk_all_pairs_g_s` exists
+  native magnitudes exist in every run class, `jerk_all_pairs_native_5hz` exists
   without a rate, and grid features exist wherever a grid exists.
 
 **By rate class.** A run's rate class (binned, uncertain, rate unknown;
@@ -267,14 +254,14 @@ feature eligibility.
 
 | Feature | Binned run | Uncertain run | Rate-unknown run |
 |---|---|---|---|
-| Native magnitude (`vm_mean_g`, `mad_native_mg`, `enmo_native_mg`) | from feature-eligible rows | from feature-eligible rows | from feature-eligible rows |
-| Jerk | pairs within 0.75-1.25 P of the bin | pairs within 0.75-1.25 P of the nominal rate (measured, borrowed or declared; level 4), `limited` / `rate_uncertain` | `jerk_g_s` unavailable: no P; `jerk_all_pairs_g_s` needs no P |
-| Grid features (`mad_mg`, `enmo_mg`, `hpfvm_mg`, both SMAs) | on the grid | on the grid built with the nominal rate where the grid's requirements hold, `limited` / `rate_uncertain` | unavailable: no grid (`rate_unknown`); likewise below the slot band (`rate_below_slot_band`) |
+| Native magnitude (`vector_magnitude_native_5hz`, `mad_native_5hz`, `enmo_native_5hz`) | from feature-eligible rows | from feature-eligible rows | from feature-eligible rows |
+| Jerk | pairs within 0.75-1.25 P of the bin | pairs within 0.75-1.25 P of the nominal rate (measured, borrowed or declared; level 4), `limited` / `rate_uncertain` | `jerk_native_5hz` unavailable: no P; `jerk_all_pairs_native_5hz` needs no P |
+| Grid features (`mad_uniform_5hz`, `enmo_uniform_5hz`, `hpfvm_uniform_5hz`, both SMAs) | on the grid | on the grid built with the nominal rate where the grid's requirements hold, `limited` / `rate_uncertain` | unavailable: no grid (`rate_unknown`); likewise below the slot band (`rate_below_slot_band`) |
 
 No rate is invented: a level-4 rate is never treated as established, and a
-run with no rate gets no grid and no `jerk_g_s` while its eligible native
-rows stay. ENMO's primary is native (`enmo_native_mg`, F2), so it exists in
-every run class; the grid ENMO (`enmo_mg`) is a sensitivity variant that
+run with no rate gets no grid and no `jerk_native_5hz` while its eligible native
+rows stay. ENMO's primary is native (`enmo_native_5hz`, F2), so it exists in
+every run class; the grid ENMO (`enmo_uniform_5hz`) is a sensitivity variant that
 shares grid MAD's VM.
 
 - A feature can exist where completeness is NA (an uncertain run has no
@@ -303,7 +290,7 @@ rejects both cases and missing metadata.
 
 **Reading coverage.** Coverage comes from quality, never from the feature
 row. This example (run by the test
-`test_features_md_coverage_example`) joins it for `enmo_native_mg`:
+`test_features_md_coverage_example`) joins it for `enmo_native_5hz`:
 
 ```python
 import pandas as pd
@@ -311,7 +298,7 @@ from cortex2_engine.accelerometer import JOIN_KEYS
 from cortex2_engine.accelerometer.quality import TIME_STATES
 from cortex2_engine.accelerometer.tables import check_same_run
 
-# f = feature_tables(...), q = quality_tables(...) of the same run (or their file footers).
+# f = acc_intensity_features(...), q = quality_tables(...) of the same run (or their file footers).
 check_same_run({"features": f.report, "quality": q.report},
                {"features": None, "quality": None}, JOIN_KEYS)
 qe = q.epochs
@@ -326,7 +313,7 @@ coverage = pd.DataFrame({
     "canonical_coverage": qe[["n_grid_slot_assigned", "n_grid_interp_supported",
                               "n_grid_filtered_supported"]].sum(axis=1) / qe["n_grid_expected"],
 })
-enmo = f.epochs[f.epochs["feature"] == "enmo_native_mg"].merge(coverage, on="epoch_start_ms")
+enmo = f.epochs[f.epochs["feature"] == "enmo_native_5hz"].merge(coverage, on="epoch_start_ms")
 # The study decides its own eligibility rule; the package applies none. NA stays NA.
 ```
 
@@ -473,7 +460,7 @@ count threshold exists. `SETTLING_EPS` is the only provisional threshold.
 
 ## Jerk
 
-`jerk_g_s` (primary, **standardised**) and `jerk_all_pairs_g_s`
+`jerk_native_5hz` (primary, **standardised**) and `jerk_all_pairs_native_5hz`
 (**sensitivity**).
 
 | Item | Rule |
@@ -482,7 +469,7 @@ count threshold exists. `SETTLING_EPS` is the only provisional threshold.
 | Pairs, primary | Both rows feature-eligible, one `segment_id`, and a normal interval 0.75 P ≤ Δt ≤ 1.25 P (ties inclusive) with P = 1000 / `nominal_hz` ms of the segment (`JITTER_TOL_REL`). This implies Δt > 0. |
 | Pairs, sensitivity | Every adjacent pair of eligible rows of one segment, whatever Δt (0 < Δt ≤ `max_gap_ms` by segment construction; F8). |
 | Input, output | Native eligible rows, axes in g, timestamps in ms; g/s. Mixed units are converted once in preprocessing, so jerk is g/s for every input unit. |
-| Rate | `jerk_g_s` needs a nominal rate (P): segments without one give `rate_unknown`; pairs judged against a level-4 rate give `limited / rate_uncertain`. `jerk_all_pairs_g_s` needs no rate and is never limited. |
+| Rate | `jerk_native_5hz` needs a nominal rate (P): segments without one give `rate_unknown`; pairs judged against a level-4 rate give `limited / rate_uncertain`. `jerk_all_pairs_native_5hz` needs no rate and is never limited. |
 | Epoch, aggregation | Each pair counts at the epoch of its later row. `pair_ms` stores ΣΔt (ms), so `value × pair_ms / 1000` is additive and day sums are exact. On uniform stamps the time-weighted value equals the pair mean. |
 | Gravity | Included; nothing is filtered. A gravity turn at constant VM is jerk: 90° in 10 s reads π/20 = 0.157 g/s at any rate. |
 | Orientation | Invariant to rotation with ideal axes (the norm of a difference). An axis offset cancels in the difference; a gain error scales the value. |
@@ -512,9 +499,12 @@ count threshold exists. `SETTLING_EPS` is the only provisional threshold.
   de-duplication without comparing values, positivity only from a
   newest-first sort, no epoch aggregation. Its 500 ms rule bridges up
   to 1, 3, 11, 23 and 48 missing samples at 5, 10, 25, 50 and 100 Hz.
-  It stays outside the package; on common pairs a re-implementation of its
-  pair rule equals this package's values (test `test_lamp_cortex_pairs`;
-  LAMP-cortex itself is not run).
+  `iter_lamp_jerk_pairs(pre)` yields the same equation on the eligible
+  rows of each segment, sorted oldest first. The native table already resolves
+  duplicate timestamps and units. The comparator never crosses source boundaries.
+  `jerk_lamp_native_5hz` averages these pairs by end time. This epoch mean
+  belongs to Cortex-2.0. For pooling, weight it by `n_used`. The historical
+  function returned individual pairs. No nominal rate is required.
 
 **Low-rate insensitivity.** A first difference of a component at f Hz,
 sampled at fs, reads the true mean jerk times
@@ -549,7 +539,7 @@ Timing error enters Δt directly:
   +0.17 % for 1 ms rounding at 100 Hz, 28 % and +8 % (+11 to +14 %
   simulated) for σ_t = 2 ms at 100 Hz;
 - time-weighting over all pairs is robust: interior timestamp errors cancel
-  in ΣΔt, so at 100 Hz with ±3 ms jitter `jerk_all_pairs_g_s` is within
+  in ΣΔt, so at 100 Hz with ±3 ms jitter `jerk_all_pairs_native_100hz` is within
   0.1 % of the truth, while the pair mean reads more than 5 % high. The
   primary keeps only normal pairs, which breaks that cancellation: its
   error has an SD of about 1.5 % over random jitter patterns (half of them
@@ -559,7 +549,7 @@ Timing error enters Δt directly:
   every 200 ms give a pair mean of 43.1 g/s against a true 2.395 g/s.
   Such rows are `batch_timing`, invalid by default. Kept
   (`exclude_batch = False`), the run reads 5 Hz, only the 191 ms
-  inter-burst pairs are normal, and `jerk_all_pairs_g_s` recovers 2.395 g/s
+  inter-burst pairs are normal, and `jerk_all_pairs_native_5hz` recovers 2.395 g/s
   (test `test_jerk_with_batch_stamps`).
 
 No correction is invented: the package keeps normal pairs, time-weights,
@@ -572,7 +562,7 @@ as jerk.
 
 ## VM
 
-`vm_mean_g` (primary, **published** quantity, **standardised** epoch mean).
+`vector_magnitude_native_5hz` (primary, **published** quantity, **standardised** epoch mean).
 
 | Item | Rule |
 |---|---|
@@ -599,15 +589,15 @@ more. Uncalibrated offsets and gains enter directly.
 
 ## MAD
 
-`mad_mg` (secondary, the standard MAD here; **published** equation,
-**standardised** input) and `mad_native_mg` (**sensitivity**). The two are
+`mad_uniform_5hz` (secondary, the standard MAD here; **published** equation,
+**standardised** input) and `mad_native_5hz` (**sensitivity**). The two are
 not interchangeable (section "Rate, sampling and comparability").
 
 | Item | Rule |
 |---|---|
 | Equation | 1000 · (1/N) Σ \|r_i − r̄\|, r̄ = (1/N) Σ r_i over the same N inputs (population form). |
-| Input, output | `mad_mg`: VM of the used grid slots; `mad_native_mg`: VM of the native eligible rows. g in, mg out. |
-| Rate | `mad_mg` exists where a grid exists (a nominal rate of at least 4.5 Hz; preprocessing.md 8), limited `rate_uncertain` on grids of uncertain runs. `mad_native_mg`: any rate. |
+| Input, output | `mad_uniform_5hz`: VM of the used grid slots; `mad_native_5hz`: VM of the native eligible rows. g in, mg out. |
+| Rate | `mad_uniform_5hz` exists where a grid exists (a nominal rate of at least 4.5 Hz; preprocessing.md 8), limited `rate_uncertain` on grids of uncertain runs. `mad_native_5hz`: any rate. |
 | Epoch, aggregation | The published epoch is 6 s; any quality epoch works (5, 6, 10 s are separate calls). Not additive: recomputed per epoch length, never averaged across epochs. |
 | Gravity | Included in r; the epoch mean removes its static part. |
 | Orientation | Invariant with ideal axes. With an offset, a posture change inside the epoch steps VM: half an epoch at 1.052 g and half at 1.072 g reads 10 mg [derived]. |
@@ -630,7 +620,7 @@ agree up to about 700 mg. Rate: no source tests 5 Hz; Clevenger
 **Limitations.** Grid MAD's band depends on the path: the slot path keeps
 2.0-2.5 Hz as delivered and receives content above 2.5 Hz folded by the
 phone; the anti-alias path attenuates 2.0-2.5 Hz and removes content above
-2.5 Hz, including the impact harmonics of walking. `mad_native_mg` avoids
+2.5 Hz, including the impact harmonics of walking. `mad_native_5hz` avoids
 the package's filtering and interpolation, but not phone filtering, folding
 (content near the sampling rate is partly removed by the epoch mean),
 sampling phase, noise or row weighting. Neither form is comparable across
@@ -658,13 +648,13 @@ energy expenditure.
 
 ## ENMO
 
-`enmo_native_mg` (primary, F2) and `enmo_mg` (**sensitivity**).
+`enmo_native_5hz` (primary, F2) and `enmo_uniform_5hz` (**sensitivity**).
 
 | Item | Rule |
 |---|---|
 | Equation | 1000 · (1/N) Σ max(r_i − 1, 0): truncated per sample, then averaged. The 1 is 1 g nominal, not local gravity. Not calibrated. |
-| Input, output | `enmo_mg`: VM of the used grid slots (the VM MAD uses); `enmo_native_mg`: VM of the native eligible rows. g in, mg out. |
-| Rate | As MAD. `enmo_native_mg` is the only ENMO where no grid exists. |
+| Input, output | `enmo_uniform_5hz`: VM of the used grid slots (the VM MAD uses); `enmo_native_5hz`: VM of the native eligible rows. g in, mg out. |
+| Rate | As MAD. `enmo_native_5hz` is the only ENMO where no grid exists. |
 | Epoch, aggregation | GGIR's default epoch is 5 s; any quality epoch works; `value × n_used` is additive. |
 | Gravity | Removes the nominal 1 g magnitude, not the gravity vector. A perfect still sensor reads 0 at any orientation. |
 | Orientation | Invariant with ideal axes; with offsets it depends on orientation (below). |
@@ -703,10 +693,10 @@ unweighted epoch mean, 5 s default, long gaps set to ENMO = 0; pampro
 v0.4.0, (VM − 1)·1000 truncated per sample. Historical Cortex: no ENMO.
 
 **Limitations.** Offset, gain and local-gravity sensitive; ENMO = 0 is not
-inactivity. `enmo_native_mg` (primary) is a per-row mean of the delivered
+inactivity. `enmo_native_5hz` (primary) is a per-row mean of the delivered
 samples: no package filter or interpolation, but phone filtering, folding,
 sampling phase, noise and row weighting enter, so it is not rate invariant
-(section "Rate, sampling and comparability"). `enmo_mg` (sensitivity) has
+(section "Rate, sampling and comparability"). `enmo_uniform_5hz` (sensitivity) has
 the grid's band and interpolation losses besides: impulsive gait above
 2.5 Hz reads near 0 on the anti-alias path while it is `available`.
 Published ENMO cut-points are comparator-only [PROVISIONAL - NEEDS
@@ -714,7 +704,7 @@ VALIDATION].
 
 ## HPFVM
 
-`hpfvm_mg` (primary, **standardised**: published filter parameters, Cortex
+`hpfvm_uniform_5hz` (primary, **standardised**: published filter parameters, Cortex
 start, restart and settling; provisional).
 
 | Item | Rule |
@@ -732,7 +722,7 @@ start, restart and settling; provisional).
 
 **Published method vs this package.**
 
-| Item | Published (White 2016 / 2019) | pampro v0.4.0 (8044fba) | `hpfvm_mg` |
+| Item | Published (White 2016 / 2019) | pampro v0.4.0 (8044fba) | `hpfvm_uniform_5hz` |
 |---|---|---|---|
 | Signal | VM | VM | grid VM, shared with MAD and ENMO |
 | Family, order, cut-off | not stated; 4 (2019); 0.2 Hz, "3 dB" (2019) | Butterworth 4, 0.2 Hz, bilinear with pre-warp | the same design at fs = 5 Hz (one fixed SOS set) |
@@ -768,8 +758,8 @@ posture changes into VM steps.
 
 ## SMA: Karantonis-inspired dynamic SMA adapted for 5 Hz
 
-`sma_dynamic_mg` (primary; F16) and `sma_demeaned_mg` (**sensitivity**).
-`sma_dynamic_mg` is a **Karantonis-inspired dynamic SMA adapted for 5 Hz
+`sma_dynamic_uniform_5hz` (primary; F16) and `sma_demeaned_uniform_5hz` (**sensitivity**).
+`sma_dynamic_uniform_5hz` is a **Karantonis-inspired dynamic SMA adapted for 5 Hz
 smartphone accelerometry** [PROVISIONAL - NEEDS VALIDATION]: it takes its
 formula and gravity filter specification from Karantonis et al. (2006) but
 is not an exact reproduction of that method (differences below).
@@ -866,7 +856,7 @@ axis (section "Filters").
   possibly psychomotor slowing, may carry much of their content in this
   band (not established). Do not over-interpret small SMA differences
   there; prefer within-person comparisons with the same placement, and
-  report the sensitivity against `sma_demeaned_mg`.
+  report the sensitivity against `sma_demeaned_uniform_5hz`.
 
 **Settling.** 30 slots (6.0 s at 5 Hz) by the pole rule of section
 "Filters". Cross-checks: the low-pass's zero-state step response is within
@@ -935,8 +925,8 @@ Historical Cortex has no SMA.
 | Candidate | Per epoch, uniform samples | Units | Gravity | Lineage | Behaviour | Status here |
 |---|---|---|---|---|---|---|
 | Raw | (1/N) Σ_i Σ_k \|a_ik\| | mg | included | none citable | 1000-1732 mg at rest, set by orientation | not shipped |
-| Demeaned | (1/N) Σ_i ‖a_i − ā‖₁ | mg | epoch mean | no primary source | epoch-length dependent; posture changes count | `sma_demeaned_mg`, sensitivity |
-| Dynamic | (1/N) Σ_i ‖a_i − ĝ_i‖₁ | mg | low-pass estimate per segment | Karantonis 2006; Mathie 2003 thesis | 0 at rest; additive; settling NA | `sma_dynamic_mg`, primary |
+| Demeaned | (1/N) Σ_i ‖a_i − ā‖₁ | mg | epoch mean | no primary source | epoch-length dependent; posture changes count | `sma_demeaned_uniform_5hz`, sensitivity |
+| Dynamic | (1/N) Σ_i ‖a_i − ĝ_i‖₁ | mg | low-pass estimate per segment | Karantonis 2006; Mathie 2003 thesis | 0 at rest; additive; settling NA | `sma_dynamic_uniform_5hz`, primary |
 | Time-integrated | Σ_i ‖·‖₁ Δt | g·s | any | Bouten 1997 IMA_tot; Mathie 2004's area per second [UNVERIFIED - NEEDS SOURCE CHECK] | scales with window length | not shipped |
 | Sample sum | Σ_i ‖·‖₁ | g·samples | any | none | scales with the rate | not shipped |
 
@@ -945,8 +935,8 @@ redesigned at 5 Hz: the only primary source that names SMA and fully
 specifies its gravity filter (the thesis FIR taps are not published). The
 alternatives evaluated and not shipped, with reasons, are in
 [decisions.md](decisions.md) (Features); comparison:
-[evidence.md](evidence.md), "SMA gravity filter". `sma_demeaned_mg` stays
-the sensitivity variant and is never substituted when `sma_dynamic_mg` is
+[evidence.md](evidence.md), "SMA gravity filter". `sma_demeaned_uniform_5hz` stays
+the sensitivity variant and is never substituted when `sma_dynamic_uniform_5hz` is
 NA; the raw, time-integrated and sample-sum forms and every threshold stay
 out.
 
@@ -961,14 +951,14 @@ synthetic ([evidence.md](evidence.md), "Features" and
 "Cross-frequency review"): they show a mechanism and its size, not how a
 real phone behaves.
 
-- **Native** (`jerk_g_s`, `vm_mean_g`, `enmo_native_mg`; sensitivity
-  `jerk_all_pairs_g_s`, `mad_native_mg`). No package filter or
+- **Native** (`jerk_native_5hz`, `vector_magnitude_native_5hz`, `enmo_native_5hz`; sensitivity
+  `jerk_all_pairs_native_5hz`, `mad_native_5hz`). No package filter or
   interpolation, so none of the grid's losses below. They keep whatever the
   phone did before delivery (its filtering, decimation or aliasing, unknown
   for these apps), and they still depend on the rate through folding,
   sampling phase, noise and row weighting.
-- **Canonical** (`hpfvm_mg`, `sma_dynamic_mg`, secondary `mad_mg`;
-  sensitivity `enmo_mg`, `sma_demeaned_mg`). One 5 Hz series per segment:
+- **Canonical** (`hpfvm_uniform_5hz`, `sma_dynamic_uniform_5hz`, secondary `mad_uniform_5hz`;
+  sensitivity `enmo_uniform_5hz`, `sma_demeaned_uniform_5hz`). One 5 Hz series per segment:
 
 | Source rate | Grid path | 0-2.0 Hz | 2.0-2.5 Hz | Above 2.5 Hz |
 |---|---|---|---|---|
@@ -1053,7 +1043,7 @@ The rules:
   interpolation and anti-alias filter add. It is not rate invariant: phone
   filtering, folding, sampling phase, noise, row weighting, calibration and
   placement still enter.
-- `mad_mg` (secondary, the standard MAD) and `mad_native_mg` (sensitivity)
+- `mad_uniform_5hz` (secondary, the standard MAD) and `mad_native_5hz` (sensitivity)
   are not interchangeable: they differ by band, interpolation, phase and
   weighting, by amounts that depend on the signal. A difference between
   them is a diagnostic, not a correction.

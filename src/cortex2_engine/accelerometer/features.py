@@ -1,33 +1,9 @@
-"""Per-epoch accelerometer features of one preprocessed record.
-
-:func:`feature_tables` reads the native table, the 5 Hz grid and the quality
-report of one preprocess run and returns one long table,
-``acc_feature_epoch``: one row per feature and UTC epoch, the epochs being
-exactly the quality epochs. Five primary features (jerk, VM and ENMO on
-the native feature-eligible rows, ``segment_id >= 0``; HPFVM and SMA on the
-canonical 5 Hz grid), MAD as a secondary feature on the grid, and four
-sensitivity variants (:data:`FEATURES`). VM is computed once per
-representation and chunk and shared by MAD and ENMO.
-
-Every value is ``available``, ``limited`` (present, with one reason) or
-``unavailable`` (NaN, with one reason); a computed 0 is a value, never NA.
-This step does not sort, deduplicate, convert, resample or anti-alias filter
-the data, and no coverage or count threshold is applied: users decide
-eligibility from ``n_used`` and the quality columns joined on
-``epoch_start_ms`` (:data:`JOIN_KEYS`). The definitions, sources and limits
-are in ``docs/accelerometer/features.md``.
-
-The two filters (a Butterworth high-pass for HPFVM, an elliptic low-pass
-gravity estimate for dynamic SMA) are stored as literal second-order sections
-and run causally by ``scipy.signal.sosfilt``, restarted at every segment from
-the steady state of its first valid slot, with their state carried across
-chunk boundaries, so the output does not depend on the chunk size.
-"""
+"""Accelerometer intensity by UTC epoch. See docs/accelerometer/features.md."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -59,28 +35,63 @@ from cortex2_engine.accelerometer.tables import (
 from cortex2_engine.accelerometer.timing import JITTER_TOL_REL
 
 #: Increment this version whenever outputs change for the same inputs.
-FEATURE_CODE_VERSION = "accf-1.1"
+FEATURE_CODE_VERSION = "accf-2.0"
 #: Version of the definitions in docs/accelerometer/features.md.
-FEATURE_DEFINITIONS_VERSION = "1.2"
+FEATURE_DEFINITIONS_VERSION = "2.0"
 
 #: name -> (unit, input, role), in table order. Input ``native``: feature-
 #: eligible native rows; ``grid``: valid 5 Hz grid slots. Role ``primary``
-#: (five), ``secondary`` (MAD) or ``sensitivity``; a role is not a
+#: (five), ``secondary`` (MAD), ``historical`` or ``sensitivity``; a role is not a
 #: validation status.
 FEATURES: Mapping[str, tuple[str, str, str]] = MappingProxyType(
     {
-        "jerk_g_s": ("g/s", "native", "primary"),
-        "vm_mean_g": ("g", "native", "primary"),
-        "mad_mg": ("mg", "grid", "secondary"),
-        "enmo_mg": ("mg", "grid", "sensitivity"),
-        "hpfvm_mg": ("mg", "grid", "primary"),
-        "sma_dynamic_mg": ("mg", "grid", "primary"),
-        "jerk_all_pairs_g_s": ("g/s", "native", "sensitivity"),
-        "mad_native_mg": ("mg", "native", "sensitivity"),
-        "enmo_native_mg": ("mg", "native", "primary"),
-        "sma_demeaned_mg": ("mg", "grid", "sensitivity"),
+        "jerk_lamp_native_5hz": ("g/s", "native", "historical"),
+        "jerk_native_5hz": ("g/s", "native", "primary"),
+        "vector_magnitude_native_5hz": ("g", "native", "primary"),
+        "mad_uniform_5hz": ("mg", "grid", "secondary"),
+        "enmo_uniform_5hz": ("mg", "grid", "sensitivity"),
+        "hpfvm_uniform_5hz": ("mg", "grid", "primary"),
+        "sma_dynamic_uniform_5hz": ("mg", "grid", "primary"),
+        "jerk_all_pairs_native_5hz": ("g/s", "native", "sensitivity"),
+        "mad_native_5hz": ("mg", "native", "sensitivity"),
+        "enmo_native_5hz": ("mg", "native", "primary"),
+        "sma_demeaned_uniform_5hz": ("mg", "grid", "sensitivity"),
     }
 )
+LAMP_THRESHOLD_MS = 500
+# Original table labels remain readable by existing notebooks.
+_OLD_NAMES = {
+    "jerk_native_5hz": "jerk_g_s",
+    "vector_magnitude_native_5hz": "vm_mean_g",
+    "mad_uniform_5hz": "mad_mg",
+    "enmo_uniform_5hz": "enmo_mg",
+    "hpfvm_uniform_5hz": "hpfvm_mg",
+    "sma_dynamic_uniform_5hz": "sma_dynamic_mg",
+    "jerk_all_pairs_native_5hz": "jerk_all_pairs_g_s",
+    "mad_native_5hz": "mad_native_mg",
+    "enmo_native_5hz": "enmo_native_mg",
+    "sma_demeaned_uniform_5hz": "sma_demeaned_mg",
+}
+LEGACY_FEATURES = MappingProxyType(
+    {old: FEATURES[key] for key, old in _OLD_NAMES.items()}
+)
+
+
+def intensity_feature_names(pre: AccPreprocessResult) -> dict[str, str]:
+    """Map stable selectors to output labels for this record's known nominal rates."""
+    rates = pre.segments["nominal_hz"].dropna().unique()
+    rate = "unknown" if not len(rates) else "mixed"
+    if len(rates) == 1:
+        rate = np.format_float_positional(float(rates[0]), trim="-") + "hz"
+    grid = "uniform_5hz"
+    if len(rates) == 1 and rates[0] > 5.5:
+        grid = rate[:-2] + "to5hz"
+    return {
+        name: name.replace("native_5hz", "native_" + rate).replace("uniform_5hz", grid)
+        for name in FEATURES
+    }
+
+
 AVAILABILITY = ("available", "limited", "unavailable")
 #: Reasons of unavailable values (first ten) and of limited ones (last three).
 REASONS = (
@@ -197,6 +208,9 @@ _SUMS = (
     "vm",
     "enmo",
     "mad",
+    "pairs_lamp",
+    "pair_ms_lamp",
+    "jerk_lamp",
     "pairs_all",
     "pair_ms_all",
     "jerk_all",
@@ -216,7 +230,7 @@ _SUMS = (
 
 @dataclass(frozen=True, eq=False)
 class AccFeatureResult:
-    """Output of :func:`feature_tables`.
+    """Output of :func:`acc_intensity_features`.
 
     Attributes:
         epochs: The long ``acc_feature_epoch`` table, feature-major, stamped
@@ -230,6 +244,70 @@ class AccFeatureResult:
     report: dict[str, Any]
 
 
+def _lamp_pairs(dt: np.ndarray, step: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """LAMP-cortex f44f78d on distinct timestamps, with dt in ms."""
+    keep = (dt > 0) & (dt < LAMP_THRESHOLD_MS)
+    return keep, step[keep] * 1000 / dt[keep]
+
+
+def iter_lamp_jerk_pairs(pre: AccPreprocessResult) -> Iterator[pd.DataFrame]:
+    """Yield original pair values in chronological batches after preprocessing.
+
+    Timestamps are unique. Never cross a segment boundary. Use this for
+    pair-level diagnostics without allocating a record-sized pair table.
+    """
+    native = pre.native
+    last = None
+    for start in range(0, len(native), 250_000):
+        part = native.iloc[start : start + 250_000]
+        part = part.loc[part.segment_id >= 0, ["timestamp_ms", "segment_id", *_AXES]]
+        if part.empty:
+            continue
+        if last is not None:
+            part = pd.concat([last, part], ignore_index=True)
+        last = part.tail(1).copy()
+        same = np.diff(part.segment_id.to_numpy()) == 0
+        t = part.timestamp_ms.to_numpy()
+        step = np.sqrt(sum(np.diff(part[c].to_numpy())[same] ** 2 for c in _AXES))
+        keep, values = _lamp_pairs(np.diff(t)[same], step)
+        if len(values):
+            yield pd.DataFrame(
+                {
+                    "start_ms": t[:-1][same][keep],
+                    "end_ms": t[1:][same][keep],
+                    "acc_jerk": values,
+                }
+            )
+
+
+def acc_intensity_features(
+    pre: AccPreprocessResult,
+    grid: pd.DataFrame,
+    quality_report: Mapping[str, Any],
+    *,
+    features: str | Sequence[str] | None = None,
+    include_gap_filled: bool = False,
+) -> AccFeatureResult:
+    """Compute selected accelerometer features using existing quality epochs.
+
+    Pass one name, a sequence of names, or None for all. Use
+    intensity_feature_names(pre).values() for the names of this record.
+    The result follows registry order. Gap-filled slots are excluded by default.
+    """
+    labels = intensity_feature_names(pre)
+    if features is not None:
+        names = [features] if isinstance(features, str) else list(features)
+        if not names or not all(isinstance(n, str) for n in names):
+            raise ValueError("features must contain one or more feature names")
+        unknown = set(names) - set(labels.values())
+        if unknown:
+            raise ValueError(
+                f"Unknown features {sorted(unknown)}. Choose from {list(labels.values())}"
+            )
+        labels = {key: name for key, name in labels.items() if name in names}
+    return _compute(pre, grid, quality_report, include_gap_filled, labels)
+
+
 def feature_tables(
     pre: AccPreprocessResult,
     grid: pd.DataFrame,
@@ -237,39 +315,17 @@ def feature_tables(
     *,
     include_gap_filled: bool = False,
 ) -> AccFeatureResult:
-    """Per-epoch jerk, VM, MAD, ENMO, HPFVM and SMA of one preprocessed record.
+    """Compatibility API for the original ten features and labels."""
+    return _compute(pre, grid, quality_report, include_gap_filled, _OLD_NAMES)
 
-    The epoch length and window come from ``quality_report``, so the feature
-    epochs are the quality epochs. One chunked native pass and one chunked
-    grid pass; the inputs are never modified.
 
-    Args:
-        pre: The :func:`pipeline.preprocess` result, or the first output of
-            ``pipeline.read_preprocess_outputs(paths,
-            native_columns=FEATURE_NATIVE_COLUMNS,
-            grid_columns=FEATURE_GRID_COLUMNS)``.
-        grid: The :func:`pipeline.grid_5hz` table of the same run.
-        quality_report: The ``report`` of :func:`quality.quality_tables` on
-            the same run, or the footer of its epoch file
-            (:func:`tables.read_table_metadata`).
-        include_gap_filled: Labelled sensitivity analysis: grid epoch means
-            also average gap-filled valid slots. The primary (False) averages
-            observation-supported slots only; gap-filled slots inside a
-            segment are filter input either way.
-
-    Returns:
-        The feature table and its footer report.
-
-    Raises:
-        TypeError: ``include_gap_filled`` is not a bool, or ``quality_report``
-            is not a mapping (pass ``quality_tables(...).report``).
-        ValueError: A table lacks a column of :data:`FEATURE_NATIVE_COLUMNS`
-            or :data:`FEATURE_GRID_COLUMNS`; the tables or the quality report
-            are not of one preprocess run (missing or differing identity,
-            counts or structure); the report's ``quality_config_hash`` does
-            not match its settings; its ``epoch_ms`` is invalid; or a
-            segment's valid grid slots are not contiguous.
-    """
+def _compute(
+    pre: AccPreprocessResult,
+    grid: pd.DataFrame,
+    quality_report: Mapping[str, Any],
+    include_gap_filled: bool,
+    labels: Mapping[str, str],
+) -> AccFeatureResult:
     if not isinstance(include_gap_filled, bool):
         raise TypeError(
             f"include_gap_filled must be a bool; got {include_gap_filled!r}"
@@ -305,10 +361,21 @@ def feature_tables(
     seg_rate = pre.segments["nominal_hz"].to_numpy(np.float64)
     run_id = pre.segments["rate_run_id"].to_numpy(np.int64)
     seg_uncertain = (run_class(pre.runs) == RUN_UNCERTAIN)[run_id]
-    _native_pass(pre.native, seg_rate, seg_uncertain, k0, epoch_ms, acc)
-    _grid_pass(
-        grid, grid_t, seg_uncertain, (ws, we), k0, epoch_ms, include_gap_filled, acc
-    )
+    selected = set(labels)
+    if any(FEATURES[key][1] == "native" for key in selected):
+        _native_pass(pre.native, seg_rate, seg_uncertain, k0, epoch_ms, acc, selected)
+    if any(FEATURES[key][1] == "grid" for key in selected):
+        _grid_pass(
+            grid,
+            grid_t,
+            seg_uncertain,
+            (ws, we),
+            k0,
+            epoch_ms,
+            include_gap_filled,
+            acc,
+            selected,
+        )
     expected = np.diff(-(-edges // SLOT_MS))  # quality.md section 5
 
     out = {k: report[k] for k in IDENTITY_KEYS}
@@ -321,6 +388,7 @@ def feature_tables(
         feature_code_version=FEATURE_CODE_VERSION,
         feature_definitions_version=FEATURE_DEFINITIONS_VERSION,
         feature_constants={
+            "lamp_threshold_ms": LAMP_THRESHOLD_MS,
             "hpfvm_sos": [list(s) for s in HPFVM_SOS],
             "hpfvm_design": HPFVM_DESIGN,
             "hpfvm_order": HPFVM_ORDER,
@@ -338,8 +406,14 @@ def feature_tables(
             "jitter_tol_rel": JITTER_TOL_REL,
         },
         features={
-            name: {"unit": unit, "input": source, "role": role}
-            for name, (unit, source, role) in FEATURES.items()
+            name: dict(
+                zip(
+                    ("unit", "input", "role"),
+                    LEGACY_FEATURES[name] if labels is _OLD_NAMES else FEATURES[key],
+                    strict=True,
+                )
+            )
+            for key, name in labels.items()
         },
     )
     out["feature_config_hash"] = config_hash(
@@ -355,7 +429,7 @@ def feature_tables(
             )
         }
     )
-    epochs = _table(acc, expected, k0, epoch_ms, include_gap_filled)
+    epochs = _table(acc, expected, k0, epoch_ms, include_gap_filled, labels)
     epochs.attrs[RUN_ID_ATTR] = report["run_id"]
     return AccFeatureResult(epochs=epochs, report=out)
 
@@ -451,6 +525,7 @@ def _native_pass(
     k0: int,
     epoch_ms: int,
     acc: dict[str, np.ndarray],
+    selected: set[str],
 ) -> None:
     """Row counts, VM, ENMO and MAD sums and jerk pairs of the native rows.
 
@@ -483,12 +558,20 @@ def _native_pass(
         acc["eligible"][ep] += np.bincount(ev, minlength=n)
         rated = np.isfinite(seg_rate[sv])
         acc["eligible_rate"][ep] += np.bincount(ev[rated], minlength=n)
-        vm = np.sqrt(xyz[0] ** 2 + xyz[1] ** 2 + xyz[2] ** 2)
-        total, mad = _deviation(ev, vm, n)
-        acc["vm"][ep] += total
-        acc["mad"][ep] += mad
-        acc["enmo"][ep] += np.bincount(ev, np.maximum(vm - 1.0, 0.0), minlength=n)
-
+        if selected.intersection(
+            {"vector_magnitude_native_5hz", "mad_native_5hz", "enmo_native_5hz"}
+        ):
+            vm = np.sqrt(sum(x**2 for x in xyz))
+            if "vector_magnitude_native_5hz" in selected:
+                acc["vm"][ep] += np.bincount(ev, vm, minlength=n)
+            if "mad_native_5hz" in selected:
+                acc["mad"][ep] += _deviation(ev, vm, n)[1]
+            if "enmo_native_5hz" in selected:
+                acc["enmo"][ep] += np.bincount(
+                    ev, np.maximum(vm - 1.0, 0.0), minlength=n
+                )
+        if not any(key.startswith("jerk_") for key in selected):
+            continue
         if last is not None:
             tv, sv = np.r_[last[0], tv], np.r_[last[1], sv]
             xyz = [np.r_[x0, x] for x0, x in zip(last[2], xyz, strict=True)]
@@ -501,9 +584,20 @@ def _native_pass(
         dt = np.diff(tv)[pair].astype(np.float64)
         step = np.sqrt(sum(np.diff(x)[pair] ** 2 for x in xyz))
         s1, e1 = sv[1:][pair], ev[1:][pair]
+        # LAMP-cortex f44f78d acc_jerk, on already distinct eligible timestamps.
+        # Each accepted pair has equal weight in our epoch summary.
+        if "jerk_lamp_native_5hz" in selected:
+            ok, lamp = _lamp_pairs(dt, step)
+            acc["pairs_lamp"][ep] += np.bincount(e1[ok], minlength=n)
+            acc["pair_ms_lamp"][ep] += np.bincount(e1[ok], dt[ok], minlength=n)
+            acc["jerk_lamp"][ep] += np.bincount(e1[ok], lamp, minlength=n)
         p = period[s1]
         normal = np.abs(dt - p) <= JITTER_TOL_REL * p
         for suffix, keep in (("_all", slice(None)), ("", normal)):
+            if (
+                "jerk_all_pairs_native_5hz" if suffix else "jerk_native_5hz"
+            ) not in selected:
+                continue
             acc[f"pairs{suffix}"][ep] += np.bincount(e1[keep], minlength=n)
             acc[f"pair_ms{suffix}"][ep] += np.bincount(e1[keep], dt[keep], minlength=n)
             acc[f"jerk{suffix}"][ep] += np.bincount(e1[keep], step[keep], minlength=n)
@@ -520,6 +614,7 @@ def _grid_pass(
     epoch_ms: int,
     include_gap_filled: bool,
     acc: dict[str, np.ndarray],
+    selected: set[str],
 ) -> None:
     """Slot counts and MAD, ENMO, HPFVM and SMA sums of the grid rows in W.
 
@@ -550,24 +645,38 @@ def _grid_pass(
         for k, x in enumerate(xyz_all):
             xyz[:, k] = x[rows][valid]
         vm = np.sqrt(xyz[:, 0] ** 2 + xyz[:, 1] ** 2 + xyz[:, 2] ** 2)
-        pos, hp, dyn, carry = _filters(t, seg, vm, xyz, carry)
+        filtered = selected.intersection(
+            {"hpfvm_uniform_5hz", "sma_dynamic_uniform_5hz"}
+        )
+        if filtered:
+            pos, hp, dyn, carry = _filters(t, seg, vm, xyz, carry)
+        else:
+            pos = np.zeros_like(t)
         used = np.ones_like(gap) if include_gap_filled else ~gap
         unc = seg_uncertain[seg]
         for group, settling in _GROUPS.items():
+            if settling and not filtered:
+                continue
             cand = pos >= settling
             acc[f"{group}_n"][ep] += np.bincount(e[cand], minlength=n)
             acc[f"{group}_gap"][ep] += np.bincount(e[cand & gap], minlength=n)
             acc[f"{group}_unc"][ep] += np.bincount(e[cand & used & unc], minlength=n)
 
         eu, vu = e[used], vm[used]
-        acc["grid_enmo"][ep] += np.bincount(eu, np.maximum(vu - 1.0, 0.0), minlength=n)
-        acc["grid_mad"][ep] += _deviation(eu, vu, n)[1]
-        for k in range(3):
-            acc["sma_demeaned"][ep] += _deviation(eu, xyz[used, k], n)[1]
-        keep = used & (pos >= HPFVM_SETTLING_SLOTS)
-        acc["hpfvm"][ep] += np.bincount(e[keep], np.abs(hp[keep]), minlength=n)
-        keep = used & (pos >= SMA_SETTLING_SLOTS)
-        acc["sma_dynamic"][ep] += np.bincount(e[keep], dyn[keep], minlength=n)
+        if "enmo_uniform_5hz" in selected:
+            acc["grid_enmo"][ep] += np.bincount(
+                eu, np.maximum(vu - 1.0, 0.0), minlength=n
+            )
+        if "mad_uniform_5hz" in selected:
+            acc["grid_mad"][ep] += _deviation(eu, vu, n)[1]
+        if "sma_demeaned_uniform_5hz" in selected:
+            for k in range(3):
+                acc["sma_demeaned"][ep] += _deviation(eu, xyz[used, k], n)[1]
+        if filtered:
+            keep = used & (pos >= HPFVM_SETTLING_SLOTS)
+            acc["hpfvm"][ep] += np.bincount(e[keep], np.abs(hp[keep]), minlength=n)
+            keep = used & (pos >= SMA_SETTLING_SLOTS)
+            acc["sma_dynamic"][ep] += np.bincount(e[keep], dyn[keep], minlength=n)
 
 
 # ------------------------------------------------------------------ table
@@ -596,6 +705,7 @@ def _table(
     k0: int,
     epoch_ms: int,
     include_gap_filled: bool,
+    labels: Mapping[str, str],
 ) -> pd.DataFrame:
     """Values, availability and reasons of every feature, as the long table."""
     n_epochs = expected.size
@@ -664,25 +774,34 @@ def _table(
     # Built one at a time inside the loop, so only one feature's inputs are
     # held besides the accumulators and the output (memory guard).
     spec = {
-        "jerk_g_s": lambda: jerk("", rate_why, acc["pairs_uncertain"]),
-        "vm_mean_g": lambda: native(acc["vm"], 1),
-        "mad_mg": lambda: gridded(acc["grid_mad"] * 1000, 2),
-        "enmo_mg": lambda: gridded(acc["grid_enmo"] * 1000, 1),
-        "hpfvm_mg": lambda: gridded(acc["hpfvm"] * 1000, 1, "hp"),
-        "sma_dynamic_mg": lambda: gridded(acc["sma_dynamic"] * 1000, 1, "lp"),
-        "jerk_all_pairs_g_s": lambda: jerk("_all", _R["no_pairs"], 0),  # F8
-        "mad_native_mg": lambda: native(acc["mad"] * 1000, 2),
-        "enmo_native_mg": lambda: native(acc["enmo"] * 1000, 1),
-        "sma_demeaned_mg": lambda: gridded(acc["sma_demeaned"] * 1000, 2),
+        "jerk_lamp_native_5hz": lambda: _Inputs(
+            acc["pairs_lamp"],
+            acc["jerk_lamp"],
+            acc["pairs_lamp"],
+            1,
+            then(native_why, _R["no_pairs"]),
+            -1,
+            ms=acc["pair_ms_lamp"],
+        ),
+        "jerk_native_5hz": lambda: jerk("", rate_why, acc["pairs_uncertain"]),
+        "vector_magnitude_native_5hz": lambda: native(acc["vm"], 1),
+        "mad_uniform_5hz": lambda: gridded(acc["grid_mad"] * 1000, 2),
+        "enmo_uniform_5hz": lambda: gridded(acc["grid_enmo"] * 1000, 1),
+        "hpfvm_uniform_5hz": lambda: gridded(acc["hpfvm"] * 1000, 1, "hp"),
+        "sma_dynamic_uniform_5hz": lambda: gridded(acc["sma_dynamic"] * 1000, 1, "lp"),
+        "jerk_all_pairs_native_5hz": lambda: jerk("_all", _R["no_pairs"], 0),  # F8
+        "mad_native_5hz": lambda: native(acc["mad"] * 1000, 2),
+        "enmo_native_5hz": lambda: native(acc["enmo"] * 1000, 1),
+        "sma_demeaned_uniform_5hz": lambda: gridded(acc["sma_demeaned"] * 1000, 2),
     }
-    shape = (len(FEATURES), n_epochs)
+    shape = (len(labels), n_epochs)
     value = np.full(shape, np.nan)
     # Final dtypes from the start: no astype copy at the peak (memory guard).
     n_used, gap = np.zeros(shape, np.int32), np.zeros(shape, np.int32)
     pair_ms = np.zeros(shape, np.int64)
     avail, reason = np.empty(shape, np.int8), np.empty(shape, np.int8)
-    is_grid, is_jerk = np.zeros(len(FEATURES), bool), np.zeros(len(FEATURES), bool)
-    for i, name in enumerate(FEATURES):
+    is_grid, is_jerk = np.zeros(len(labels), bool), np.zeros(len(labels), bool)
+    for i, name in enumerate(labels):
         f = spec[name]()
         na = f.n < f.minimum
         n_used[i] = f.n
@@ -694,12 +813,12 @@ def _table(
             gap[i] = f.n_gap
         if is_jerk[i]:
             pair_ms[i] = f.ms
-    feature = np.repeat(np.arange(len(FEATURES), dtype=np.int8), n_epochs)
+    feature = np.repeat(np.arange(len(labels), dtype=np.int8), n_epochs)
     starts = (k0 + np.arange(n_epochs, dtype=np.int64)) * epoch_ms
     return pd.DataFrame(
         {
-            "epoch_start_ms": np.tile(starts, len(FEATURES)),
-            "feature": category(feature, tuple(FEATURES)),
+            "epoch_start_ms": np.tile(starts, len(labels)),
+            "feature": category(feature, tuple(labels.values())),
             "value": value.ravel(),
             "availability": category(avail.ravel(), AVAILABILITY),
             "reason": category(reason.ravel(), REASONS),
