@@ -1,5 +1,7 @@
 # Accelerometer data quality
 
+For epoch coverage and gap onsets, use [`acc_missingness(q.epochs)`](intensity.md#missingness).
+
 This reference defines the metrics, denominators and interpretation of the
 accelerometer data-quality tables. Column meanings: the schema YAMLs
 `acc_quality_epoch`, `acc_quality_day`, `acc_quality_hist` and
@@ -514,7 +516,7 @@ subtracted.
 ## 9. Joining features
 
 Feature tables (`acc_feature_epoch`, [features.md](features.md)) use these
-epochs: `feature_tables` takes the epoch length and window from this
+epochs: `acc_intensity_features` takes the epoch length and window from this
 module's report. They join an `acc_quality_epoch` table on
 `epoch_start_ms` only after `tables.check_same_run(..., features.JOIN_KEYS)`
 (the run identity, `epoch_ms` and `quality_config_hash`). No quality column

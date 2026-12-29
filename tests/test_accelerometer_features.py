@@ -33,7 +33,6 @@ import pytest
 from scipy import signal
 
 from cortex2_engine.accelerometer import (
-    FEATURES,
     JOIN_KEYS,
     AccPreprocessConfig,
     feature_tables,
@@ -49,6 +48,10 @@ from cortex2_engine.accelerometer.features import (
     HPFVM_SOS,
     SMA_GRAVITY_SOS,
     SMA_SETTLING_SLOTS,
+    acc_intensity_features,
+)
+from cortex2_engine.accelerometer.features import (
+    LEGACY_FEATURES as FEATURES,
 )
 from cortex2_engine.accelerometer.tables import (
     RUN_ID_ATTR,
@@ -1263,7 +1266,9 @@ def test_features_md_coverage_example():
     t = regular(5, 60)
     s = seconds(t)
     drop = ((s >= 12) & (s < 19)) | ((s > 35.1) & (s < 35.5)) | ((s >= 41) & (s < 50))
-    f, q, *_ = run(rows(t[~drop], walk(t[~drop])), window=(T0, T0 + 60_000))
+    _, q, res, grid = run(rows(t[~drop], walk(t[~drop])), window=(T0, T0 + 60_000))
+    # The example documents acc_intensity_features, whose names carry the rate.
+    f = acc_intensity_features(res, grid, q.report)
     text = (Path(__file__).parents[1] / "docs/accelerometer/features.md").read_text()
     code = [
         b for b in re.findall(r"```python\n(.*?)```", text, re.DOTALL) if "enmo =" in b
@@ -1272,6 +1277,7 @@ def test_features_md_coverage_example():
     scope = {"f": f, "q": q}
     exec(code[0], scope)  # noqa: S102 - the repository's own documentation
     got = scope["enmo"].set_index("epoch_start_ms")
+    assert got.index.tolist() == [T0 + 10_000 * i for i in range(6)]
     assert (got["availability"] == "available").all()
     # The table printed below the example, as written (two decimals).
     table = re.findall(
@@ -1956,8 +1962,8 @@ def test_footer(monkeypatch):
             "input": source,
             "role": role,
         }
-    assert f.report["feature_definitions_version"] == "1.2"
-    assert f.report["feature_code_version"] == "accf-1.1"
+    assert f.report["feature_definitions_version"] == "2.0"
+    assert f.report["feature_code_version"] == "accf-2.0"
     constants = f.report["feature_constants"]
     assert constants["hpfvm_settling_slots"] == 73
     assert constants["sma_settling_slots"] == 30
@@ -1998,7 +2004,7 @@ def test_footer(monkeypatch):
     # So does a role, a filter section or a stated design.
     monkeypatch.undo()
     for name, value in (
-        ("FEATURES", {**FEATURES, "mad_mg": ("mg", "grid", "primary")}),
+        ("LEGACY_FEATURES", {**FEATURES, "mad_mg": ("mg", "grid", "primary")}),
         ("SMA_GRAVITY_SOS", tuple(map(tuple, SCIPY_LP[::-1]))),
         ("SMA_GRAVITY_DESIGN", "other"),
         ("SMA_GRAVITY_ORDER", 4),
@@ -2089,3 +2095,63 @@ def test_feature_memory():
     assert n_epochs == 30 * 8_640
     assert size / n_epochs < 400  # the output table, about 37 B per row
     assert (peak - size) / n_epochs < 400
+
+
+def test_select_intensity():
+    from cortex2_engine.accelerometer import (
+        acc_intensity_features,
+        acc_missingness,
+        iter_lamp_jerk_pairs,
+    )
+
+    t = regular(5, 30)
+    t[9] += 75
+    t[12] += 300
+    t = np.delete(t, 13)
+    xyz = walk(t)
+    _, q, res, grid = run(rows(t, xyz))
+    args = res, grid, q.report
+    full = acc_intensity_features(*args)
+    check_table(full.epochs, SCHEMA)
+    for name in full.report["features"]:
+        one = acc_intensity_features(*args, features=name)
+        assert list(one.report["features"]) == [name]
+        assert one.report["feature_config_hash"] != full.report["feature_config_hash"]
+        expected = full.epochs[full.epochs.feature == name]
+        pd.testing.assert_frame_equal(
+            one.epochs, expected.reset_index(drop=True), check_categorical=False
+        )
+    ref = lamp_cortex_pairs(t, xyz)
+    pairs = pd.concat(iter_lamp_jerk_pairs(res))
+    np.testing.assert_allclose(pairs.acc_jerk, ref.acc_jerk.iloc[::-1])
+    np.testing.assert_array_equal(pairs.end_ms, ref.end.iloc[::-1])
+    missing = acc_missingness(q.epochs)
+    assert (
+        missing.n_supported + missing.n_gap_filled + missing.n_missing
+        == missing.n_expected
+    ).all()
+    lamp = full.epochs[full.epochs.feature == "jerk_lamp_native_5hz"]
+    np.testing.assert_allclose(
+        lamp.value, ref.groupby(ref.end // 10000).acc_jerk.mean()
+    )
+    assert lamp.n_used.sum() == len(t) - 2  # exactly 500 ms excluded
+    for bad in ([], "jerk", ["mad_uniform_5hz", "unknown"]):
+        with pytest.raises(ValueError):
+            acc_intensity_features(*args, features=bad)
+
+
+def test_empty_epochs_and_gap_onsets():
+    from cortex2_engine.accelerometer import acc_missingness
+
+    t = np.r_[regular(5, 10), regular(5, 10) + 30000]
+    _, q, _, _ = run(rows(t, walk(t)), window=(T0 - 10000, T0 + 40000))
+    result = acc_missingness(q.epochs)
+    assert list(result.state) == [
+        "no_samples",
+        "complete",
+        "no_samples",
+        "no_samples",
+        "complete",
+    ]
+    assert result.empty_onset.tolist() == [False, False, True, False, False]
+    assert result.coverage.tolist() == [0, 1, 0, 0, 1]

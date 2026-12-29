@@ -1,5 +1,7 @@
 # Accelerometer evidence
 
+The saved experiments use the original `feature_tables` labels. See the [current feature names](intensity.md).
+
 Synthetic experiments and source checks supporting the design decisions
 ([decisions.md](decisions.md)) and rules ([preprocessing.md](preprocessing.md),
 [quality.md](quality.md), [features.md](features.md)). All measurements are

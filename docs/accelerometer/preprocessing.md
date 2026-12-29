@@ -71,7 +71,7 @@ write_table(grid, path, "acc_grid_5hz", res.report)  # likewise native, runs, se
     version, and equal `run_id`, `config_hash`, `input_sha256` and window;
     this is the shared footer validation routine).
     `pipeline.read_preprocess_outputs` calls it before reading any row, and
-    `quality_tables` and `feature_tables` reuse the same checks
+    `quality_tables` and `acc_intensity_features` reuse the same checks
     (`pipeline.check_preprocess_outputs`).
 
   Equal row counts never make two runs' tables acceptable.
