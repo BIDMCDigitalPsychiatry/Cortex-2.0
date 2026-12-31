@@ -2,7 +2,7 @@
 
     python -m cortex2_engine.accelerometer.study --config study.yaml
     python -m cortex2_engine.accelerometer.study --config study.yaml \\
-        --measures mad_uniform_5hz
+        --measures mad_native_5hz
     python -m cortex2_engine.accelerometer.study --config study.yaml \\
         --eligibility-only
 """

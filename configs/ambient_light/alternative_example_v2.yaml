@@ -1,0 +1,36 @@
+# Example of a different study: a phone that is expected to report about every
+# five seconds, whole-day eligibility, calendar weeks and a rolling window.
+#
+# It is an example of what can be configured, not a recommendation. Its hour rule
+# (60 valid readings, a quarter of them with color) is ILLUSTRATIVE and has the
+# status "candidate": it reports passed or failed and never eligibility.
+
+ambient_light:
+  settings_version: 2
+  profile: alternative_example_v2
+  profile_version: "2"
+
+  observation_time:
+    bout_gap_s: 30
+    interval_edges_s: [0, 1, 2, 5, 10, 30, 60, 600, 3600]
+    duration_edges_s: [0, 60, 600, 3600]
+
+  time:
+    timezone: Europe/London
+    day_start: "00:00"
+    study_dates: local_days
+    resolutions: [hour, time_of_day, day, week, rolling, episode]
+    time_of_day:
+      evening: {start: "18:00", end: "23:00"}
+      night: {start: "22:00", end: "06:00"}
+    week_start: monday
+    rolling_days: 3
+
+  eligibility:
+    rule_version: "2-example"
+    rule_status: candidate
+    min_hour_readings: 60
+    min_hour_color_fraction: 0.25
+    min_day_usable_hours: 8
+    min_week_eligible_days: 5
+    min_rolling_eligible_days: 2

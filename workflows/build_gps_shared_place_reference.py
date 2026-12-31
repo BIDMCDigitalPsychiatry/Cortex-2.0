@@ -27,6 +27,10 @@ SOURCES = (
 REQUESTED = DC / 'feature_reliability/gps_clinical/gps_clinical_weekly_requested_days.parquet'
 EMA = DC / 'clinical/daily_ema/daily_ema_gps_participants.csv'
 MAX_GAP_MS = 60_000
+# Columns of a stay that places are made from.
+STAY_COLUMNS = ['episode_start_ms', 'episode_end_ms', 'duration_ms', 'anchor_latitude',
+                'anchor_longitude', 'anchor_accuracy_m', 'representative_latitude',
+                'representative_longitude', 'max_anchor_distance_m', 'date']
 
 
 def requested_dates(pid):
@@ -41,7 +45,7 @@ def requested_dates(pid):
     return dates
 
 
-def build(pid, compatibility_multiplier):
+def build(pid, compatibility_multiplier, *, root=None, allow_empty=False):
     dates = requested_dates(pid)
     frames = []
     sources_used = []
@@ -62,7 +66,10 @@ def build(pid, compatibility_multiplier):
             sources_used.append(path.name)
             dates.update(frame['date'].dropna().astype(str))
     if not frames:
-        raise RuntimeError(f'No GPS observations for {pid} in either raw cache')
+        if not allow_empty:
+            raise RuntimeError(f'No GPS observations for {pid} in either raw cache')
+        frames = [pd.DataFrame(columns=['date', 'timestamp', 'latitude', 'longitude',
+                                        'accuracy'])]
     raw = pd.concat(frames, ignore_index=True)
     raw = raw.dropna(subset=['date', 'timestamp', 'latitude', 'longitude'])
     raw = raw.drop_duplicates(['timestamp', 'latitude', 'longitude', 'accuracy'])
@@ -88,7 +95,9 @@ def build(pid, compatibility_multiplier):
             segments['date'] = date
             sections.append(segments)
     if not sections:
-        raise RuntimeError(f'No supported location episodes for {pid}')
+        if not allow_empty:
+            raise RuntimeError(f'No supported location episodes for {pid}')
+        sections = [pd.DataFrame(columns=STAY_COLUMNS)]
     segments = pd.concat(sections, ignore_index=True)
     assignments, places = build_place_candidates(
         segments, compatibility_multiplier=compatibility_multiplier)
@@ -104,7 +113,7 @@ def build(pid, compatibility_multiplier):
     )
     path = save_reference(pid, assignments, places, home, dates,
                           compatibility_multiplier=compatibility_multiplier,
-                          source_names=sources_used)
+                          source_names=sources_used, root=root)
     print(f'{pid}: {len(raw):,} unique fixes, {len(places)} places, home={home["home_status"]}')
     print('Reference saved:', path)
 
@@ -113,5 +122,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--participant', required=True, help='Participant ID; build one at a time')
     parser.add_argument('--compatibility-multiplier', type=float, default=1.0)
+    parser.add_argument('--allow-empty', action='store_true',
+                        help='Save an explicit reference without places for a participant '
+                             'who has no supported stay. Without it, that is an error.')
     args = parser.parse_args()
-    build(args.participant, args.compatibility_multiplier)
+    build(args.participant, args.compatibility_multiplier, allow_empty=args.allow_empty)

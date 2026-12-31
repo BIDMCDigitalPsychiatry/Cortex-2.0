@@ -11,8 +11,8 @@ rules: [preprocessing.md](preprocessing.md); measurements:
 [decisions.md](decisions.md).
 
 The quality module adds no preprocessing. It reads the outputs of one
-`preprocess` call and its `grid_5hz` table, and never re-derives runs,
-segments, validity, feature eligibility or grid provenance. Nothing here
+`preprocess` call and never re-derives runs, segments, validity or feature
+eligibility. Nothing here
 infers non-wear, sleep, stillness or malfunction, scores a record or decides
 eligibility: it counts the eligibility preprocessing stored
 (`segment_id >= 0`, preprocessing.md 5).
@@ -28,19 +28,19 @@ is never 0.
 | 1 | Native completeness within rate-known recording intervals | `native_completeness_rate_known` | `Vb / Xm`: valid samples over run time at each run's observed rate (level 3). Conditional: never whole-window completeness. |
 | 2 | Native completeness under a verified protocol | `native_completeness_verified` | `n_native_valid / (ms_in_window x f / 1000)`, only with a `verified_*` rate (levels 1-2). |
 | 3 | Estimated completeness under an assumed protocol | `native_completeness_assumed` | Same formula, only with an `assumed` rate (level 4); labelled "estimated, assumed rate". |
-| 4 | Canonical observation-supported coverage | `canonical_coverage` | Supported grid slots over the slots of the whole window (section 5). |
+| 4 | Occupancy | `slot_occupancy` | Whole 200 ms bins that hold an eligible reading over the whole bins of the window (section 5). |
 | 5 | Rate-known share | `rate_known_share` | The share of the window whose rate is known at the levels in force: 1 with a verified rate, else `observed_rate_share`. |
 | 6 | Rate-unknown duration | `ms_rate_unknown` | ms with no rate (level 5): `ms_run_rate_unknown + ms_gap_rate_unknown`; 0 with a verified rate. |
-| 7 | Missing and unavailable duration | `ms_grid_missing`, `ms_grid_unavailable` | Missing grid slots x 200 ms, and the part of them with no grid possible (`grid_unavailable_reason`). |
+| 7 | Supported pair time | `supported_pair_ms` | Time inside pairs of consecutive eligible readings 150-250 ms apart in an established 5 Hz segment (section 5). |
 
 Measure 1 is always shown beside 4 and 5, and beside its feature-eligible
 variant `feature_eligible_completeness_rate_known` (section 4). It is
 conditional on rate-established intervals (stable runs, level 3): how
 complete delivery was while such a run was recording, never how much of
 the window was recorded. A window with one complete minute of recording in
-an hour gives 1. The window-wide measures are `canonical_coverage` (4) and
-`rate_known_share` (5), with `ms_rate_unknown` (6) and the missing and
-unavailable duration (7); an undefined ratio is NA, never 0. A measured rate
+an hour gives 1. The window-wide measures are `slot_occupancy` (4) and
+`rate_known_share` (5), with `ms_rate_unknown` (6) and the supported pair
+time (7); an undefined ratio is NA, never 0. A measured rate
 just under 5 Hz is an observed rate (level 3), never evidence of a verified
 5 Hz protocol (levels 1-2, section 3).
 
@@ -49,14 +49,13 @@ Additional diagnostics: `observed_rate_share` and `ms_rate_unobserved`
 (relative to the nominal rate bin, inferred, level 4);
 `native_completeness_rate_uncertain` (estimated from the record);
 `ms_rate_uncertain`; `ms_silence`; the shortfall parts; the invalid
-classes; intervals bridging missing samples; the histograms; calibration;
-and the `*_midpoint_carry` sensitivity measures.
+classes; intervals bridging missing samples; the histograms; and calibration.
 
-**Partitioning and aggregation.** The seven `ms_*` time states partition the window
+**Partitioning and aggregation.** The five `ms_*` time states partition the window
 (every epoch, day and record); `observed_rate_share` and
-`ms_rate_unobserved / ms_in_window` add to 1; the grid categories plus
-missing partition the expected slots; and the shortfall parts partition the
-shortfall. With no external rate and no carry, `observed_rate_share`,
+`ms_rate_unobserved / ms_in_window` add to 1; occupied and
+empty bins partition the expected bins; and the shortfall parts partition the
+shortfall. With no external rate, `observed_rate_share`,
 `ms_rate_uncertain`, `ms_rate_unknown` and `ms_multi_source` (each over
 `ms_in_window`) add to 1, so 1 - `rate_known_share` is not the rate-unknown
 share: it also holds level-4 (uncertain) and multi-source time. Nothing else
@@ -65,28 +64,26 @@ is a partition: completeness ratios of different denominators never add.
 ## API
 
 ```python
-from cortex2_engine.accelerometer import grid_5hz, preprocess, quality_tables
+from cortex2_engine.accelerometer import preprocess, quality_tables
 
 res = preprocess(df, window=(start_ms, end_ms))
-grid = grid_5hz(res.native, res.segments)
-q = quality_tables(res, grid, epoch_ms=10_000, tz_name="America/New_York",
+q = quality_tables(res, epoch_ms=10_000, tz_name="America/New_York",
                    day_boundary_local="04:00",
                    expected_rate_hz=None,          # one rate for the window, from outside
                    expected_rate_provenance=None,  # verified_protocol | verified_device | assumed
-                   expected_rate_reference=None,   # required for verified_*
-                   gap_carry="none")               # "midpoint": the sensitivity analysis
+                   expected_rate_reference=None)   # required for verified_*
 q.epochs, q.days, q.histograms, q.record, q.report
 ```
 
 - **File mode.** `read_preprocess_outputs({"native": ..., "runs": ...,
-  "segments": ..., "grid": ...}, native_columns=quality.NATIVE_COLUMNS,
-  grid_columns=quality.GRID_COLUMNS)` (in `pipeline.py`) checks the four
+  "segments": ...}, native_columns=quality.NATIVE_COLUMNS)` (in
+  `pipeline.py`) checks the three
   footers (preprocessing.md, API), then reads the columns the quality pass
   uses, one row group at a time. The report is the native file's footer.
   The output equals memory mode.
 - **Settings** (window, window source, epoch, zone, boundary, daily status,
   `expected_rate_hz` with `expected_rate_provenance` and
-  `expected_rate_reference`, `gap_carry`) and the constants, including the
+  `expected_rate_reference`) and the constants, including the
   histogram edges, are in `q.report`, for the table footers. They are not
   table columns. The report also carries:
   - the preprocess run identity (`run_id`, `input_sha256`, `config_hash`,
@@ -94,11 +91,9 @@ q.epochs, q.days, q.histograms, q.record, q.report
   - `quality_code_version`, the `quality.QUALITY_CODE_VERSION` of the code
     that made these tables, incremented manually when the quality tables change for
     the same inputs and settings (`code_version` is that of the preprocess
-    run, `pipeline.CODE_VERSION`, which also covers
-    `grid_5hz`: a grid made by newer code from older preprocess outputs is
-    not detected);
+    run, `pipeline.CODE_VERSION`);
   - `quality_config_hash`, a hash of the settings, the constants and
-    `quality_code_version`, so tables made under another gap policy, rate
+    `quality_code_version`, so tables made under another rate
     provenance or quality code are never joined;
   - `exclude_ambiguous_zero`, the eligibility rule behind the eligible
     counts (already in `config_hash`);
@@ -119,12 +114,11 @@ q.epochs, q.days, q.histograms, q.record, q.report
     a boundary that is not `HH:MM`; an expected rate that is not a number
     greater than 0; a rate without a provenance, or a provenance or
     reference without a rate; an unknown provenance; a `verified_*` rate
-    without a non-empty reference; a `gap_carry` other than `none` or
-    `midpoint`.
+    without a non-empty reference.
   - Inputs from different calls: `pipeline.check_preprocess_outputs`
     (shared with features; preprocessing.md, API, Run identity) checks the
-    run identity, then the structure and counts, then each segment's grid
-    span; the full list is its Raises section.
+    run identity, then the structure and counts; the full list is its Raises
+    section.
   - The zone and days, which need the window: an unknown zone (`TypeError`
     for a zone that is not a string); a day start inside the window that is
     not a multiple of `epoch_ms` (the message names the local day start,
@@ -138,12 +132,12 @@ q.epochs, q.days, q.histograms, q.record, q.report
   (`declared_sampling_hz`) is never read for it: it is a declaration, not a
   verification. It never sets the denominator of measures 1-3 or the
   rate-known share, but, like a borrowed rate, it can give a `too_short` run
-  its nominal rate, which measures 4, 6 and 7 follow (Limitations). A caller who has verified a rate passes
+  its nominal rate, which measures 6 and 7 follow (Limitations). A caller who has verified a rate passes
   it with `verified_protocol` or `verified_device` and the document as
   `expected_rate_reference`. A rate nobody has verified, such as a
   protocol's nominal 5 Hz, is `assumed`; neither the record's own measured
   rate nor app source code makes it verified.
-- **Cost.** Two chunked row passes (native, grid) and O(runs + segments)
+- **Cost.** One chunked row pass and O(runs + segments)
   interval sums; no sorting or conversion is performed. Native chunks are cut at
   multiples of `UNIT_BLOCK_MS`, so only the last eligible row carries across a
   chunk boundary. Memory is O(epochs) besides the inputs and one chunk, so small
@@ -155,12 +149,11 @@ q.epochs, q.days, q.histograms, q.record, q.report
 **Window.** `W = [window_start_ms, window_end_ms)` of the preprocess report,
 explicit or inferred. It is never trimmed, widened or re-inferred. Partial
 epochs and days keep their clipped length as denominator and are never
-scaled up. Grid rows outside W (slot rounding at an inferred window's ends)
-are counted only in `acc_quality_record.n_grid_rows_outside_window`.
+scaled up.
 
 **Epochs.** Half-open UTC epochs `[kE, (k + 1)E)`, from `floor(ws / E)` to
 `ceil(we / E) - 1`. Every epoch that overlaps W has a row, empty or not.
-Because E is a multiple of 200 ms, a grid slot never straddles two epochs.
+Because E is a multiple of 200 ms, a bin never straddles two epochs.
 Default E = 10 s.
 
 **Days (rule A).** Day D is `[S(D), S(D + 1))` in an explicit IANA zone,
@@ -209,7 +202,7 @@ and nothing is assigned wholly to the wrong day.
   remedy: an `epoch_ms` that divides 60,000, or `tz_name=None`.
 - Day sums equal epoch sums even when an epoch is put in the wrong day, so
   the tests also check each day on its own: its states sum to its clipped
-  length, and its native rows and grid slots match counts made from the
+  length, and its native rows and bins match counts made from the
   timestamps (`assert_days_clipped`).
 
 ## 2. Rate classes and run support
@@ -255,14 +248,13 @@ one of five levels; a measure says which it uses.
 | 5 | Unknown | rate-unknown runs and silence; footer provenance `none` with no rate passed |
 
 A level-4 rate is never pooled with level 3. Measures 1-3 and the rate-known
-share use levels 1-3 only. Canonical coverage, the missing and unavailable
-duration and `ms_rate_unknown` follow the run classes and the grid, so they
-can rest on a `too_short` run's level-4 rate, borrowed or declared
+share use levels 1-3 only. `ms_rate_unknown` and the supported pair time
+follow the run classes, so they can rest on a `too_short` run's level-4 rate, borrowed or declared
 (Limitations). One external rate covers the whole window (per-interval rates
 are not supported).
 
-Every in-window millisecond is in exactly one of seven states; the first
-that holds wins. Each is an int32 ms column per epoch, and the seven sum to
+Every in-window millisecond is in exactly one of five states; the first
+that holds wins. Each is an int32 ms column per epoch, and the five sum to
 the epoch's in-window length.
 
 | State | Time | Native expected rate |
@@ -271,16 +263,11 @@ the epoch's in-window length.
 | `run_binned` | binned-run support | measured (level 3); the bin (level 4) |
 | `run_uncertain` | uncertain-run support | nominal, estimated (level 4) |
 | `run_rate_unknown` | rate-unknown run support | none |
-| `gap_carried` | midpoint sensitivity only: silence carried from a binned run | that run's bin |
-| `gap_carried_uncertain` | midpoint sensitivity only: silence carried from an uncertain run | that run's nominal rate, estimated |
-| `gap_rate_unknown` | silence (all of it with no carry) | none |
+| `gap_rate_unknown` | silence | none |
 
-**No carry is primary (L22).** With `gap_carry = "none"` (default) every
-silence is `gap_rate_unknown`: a neighbour's rate is never carried across
+**No rate is carried (L22).** Every silence is `gap_rate_unknown`: a neighbour's rate is never carried across
 it, and gap time enters a denominator only through a verified rate (levels
-1-2, measure 2). The two carried states, their row counts and
-`native_expected_gap_x1000` are then 0; `ms_silence` is the same under
-both policies, so zero carried columns never read as "no gaps".
+1-2, measure 2). The duration of silence is `ms_silence`.
 
 **`max_gap_ms` is the hole/silence line (L22).** A hole up to `max_gap_ms`
 (1,000 ms, D3) between two samples does not split the recording segment, so
@@ -291,28 +278,6 @@ other cap exists. The footer records `max_gap_ms` and
 `max_gap_ms_is_default`. At the line the rate-known denominator jumps by
 about `(gap - P) x f` samples (fixture E below: 4 samples at 5 Hz between
 holes of 1,000 and 1,001 ms).
-
-**Midpoint carry, the sensitivity (L1).** With
-`gap_carry = "midpoint"` silence between two pieces is split at its midpoint
-`(a + b) // 2`, and each half takes the class and rate of the piece beside
-it; silence at a window end is carried from the one piece beside it; there is
-no duration cap. Pinned reference digests of every shared column guard it
-(`test_midpoint_reproduces_reference_digests`). Its measures are named
-`*_midpoint_carry` and are NA under no carry. Known effect: a short rate-unknown or uncertain run inside a long silence
-(one stray sample is enough) takes the half of the silence on each side out
-of the carried denominator; in a 20 h silence between two 60 s runs at
-5 Hz, one stray sample halves the carried share (1.0 to 0.50) and about
-doubles the carried completeness (`test_stray_sample_in_long_silence`).
-Under no carry the same sample changes nothing but 1 ms of silence.
-
-**What each policy measures.** Three policies, compared and not ranked
-(`test_rate_policy_fixtures`):
-
-| Policy | Denominator | The completeness figure then means | Rate-known share |
-|---|---|---|---|
-| P: `gap_carry = none`, no rate (primary) | `Xm`, run time at the observed rate | delivery while a stable run was recording; silence is reported apart as `ms_silence` and `ms_rate_unknown` | the observed share: run time over the window |
-| M: `gap_carry = midpoint` (sensitivity) | `Xr + Xg`, run time and carried silence at the bins | delivery as if each neighbouring rate had held through the silence; one stray sample moves it | about 1 whenever every silence has a binned neighbour |
-| A: `none` with an assumed 5 Hz | `ms_in_window x 5 / 1000`, the whole window | delivery against a protocol nobody verified; only as good as the assumption | the observed share (an assumed rate is level 4) |
 
 Native rows are counted by the state of their timestamp (L3). Rows off the
 rate timeline (non-finite, multi-source, excluded batch rows) can lie in
@@ -325,27 +290,25 @@ Additive storage: integer counts and ms, int64 expected samples x 1000, and
 float64 sums. Day and record values are sums of epochs; every ratio is
 formed after summing. A zero denominator gives NA, "unavailable", never 0.
 **Conditional completeness is never whole-interval completeness.** Empty
-epochs keep their window-based denominators (50 grid slots per 10 s; time x
-f for measures 2 and 3), and expected grid counts stay window-based. The
+epochs keep their window-based denominators (50 bins per 10 s; time x
+f for measures 2 and 3), and expected bins stay window-based. The
 conditional measure is NA in an epoch with no binned-run time, never 0; an
 epoch that holds only the P/2 support sliver beside a run's end sample
 reads 0 (Limitations, epoch-edge noise).
 
 Symbols: `Xm = native_expected_measured`,
 `Xr = native_expected_run_x1000 / 1000`,
-`Xg = native_expected_gap_x1000 / 1000`, `Xu = native_expected_uncertain`,
 `Vb = n_native_valid_binned`, `Eb = n_native_eligible_binned`,
 `Rb = n_native_rows_run_binned`, f the footer's `expected_rate_hz`,
 `Wms = ms_in_window`.
 
     Xm = Σ_binned |support ∩ epoch| x rate_measured_hz / 1000   (level 3)
     Xr = Σ_binned |support ∩ epoch| x rate_bin_hz / 1000        (exact; level 4)
-    Xg = Σ |gap_carried ∩ epoch| x carried bin / 1000           (midpoint only)
-    Xu = Σ |(run_uncertain ∪ gap_carried_uncertain) ∩ epoch| x nominal / 1000
+    Xu = Σ |run_uncertain ∩ epoch| x nominal / 1000
 
 | Measure | Expression |
 |---|---|
-| native completeness, rate known (headline 1, L23) | `Vb / Xm`; always beside `rate_known_share` and `canonical_coverage` |
+| native completeness, rate known (headline 1, L23) | `Vb / Xm`; always beside `rate_known_share` and `slot_occupancy` |
 | recording completeness, rate known (L3) | `Rb / Xm`, valid or not |
 | relative to the nominal rate bin (inferred, level 4) | `Vb / Xr`, with the clock part `Xr - Xm` beside it |
 | verified (headline 2) | `n_native_valid / (Wms x f / 1000)`, only with a `verified_*` provenance |
@@ -359,9 +322,7 @@ Symbols: `Xm = native_expected_measured`,
 | observed-rate share; rate unobserved | `ms_run_binned / Wms`; `Wms - ms_run_binned` |
 | rate-known share (headline 5) | 1 with a `verified_*` rate, else the observed share |
 | rate-unknown duration (headline 6) | `ms_run_rate_unknown + ms_gap_rate_unknown`, 0 with a `verified_*` rate |
-| rate-uncertain duration; silence | `ms_run_uncertain + ms_gap_carried_uncertain`; the three gap states |
-| missing and unavailable duration (headline 7) | `n_grid_missing x 200`, of which `n_grid_unavailable x 200` (ms) |
-| midpoint sensitivity (NA under no carry) | `Vb / (Xr + Xg)`; `(Rb + n_native_rows_gap_carried) / (Xr + Xg)`; share `(ms_run_binned + ms_gap_carried) / Wms`; carried shortfall `Xg` |
+| rate-uncertain duration; silence | `ms_run_uncertain`; `ms_gap_rate_unknown` |
 | observed rate | `(Rb + n_native_rows_run_uncertain) x 1000 / (ms_run_binned + ms_run_uncertain)` Hz; run-time weighted when pooled (L20) |
 
 Batch rows whose values pass every check have reason `batch_timing`, class
@@ -381,32 +342,26 @@ shortfall (or surplus), and `shortfall_clock` reads 0. Synthetic, no loss
 or jitter: a 49.5 Hz clock reads 50 Hz and measure 1 reads 0.9905; 99 Hz
 reads 100 Hz and 0.9902; 4.95 Hz (202 ms intervals) is resolved.
 
-**Synthetic comparison of the three policies** (pinned in
-`test_rate_policy_fixtures`, at most 1,200 rows each; not ranked).
-Columns: P `native_completeness_rate_known` and `observed_rate_share`; M
-`native_completeness_midpoint_carry` and its share; A
-`native_completeness_assumed`. Canonical coverage, `ms_silence` and measure
-1 are the same under all three in every fixture, and the epoch tables under
-A equal those under P (`test_gap_policies_differ_only_in_silence`).
+**Synthetic comparison of the denominators** (pinned in
+`test_rate_policy_fixtures`, at most 1,200 rows each). P is
+`native_completeness_rate_known` with `observed_rate_share`; A is
+`native_completeness_assumed`, the whole window at an assumed 5 Hz.
 
-| Fixture | P | P share | M | M share | A |
-|---|---|---|---|---|---|
-| A: two 60 s runs at 5 Hz, 10 % loss, 2 h silence | 0.9038 | 0.0163 | 0.0148 | 1.000 | 0.0148 |
-| B: A + one stray sample | 0.9038 | 0.0163 | 0.0290 | 0.508 | 0.0148 |
-| C: A + a 60 s irregular run | 0.9038 | 0.0163 | 0.0293 | 0.504 | 0.0213 |
-| D: A + 30 min leading silence | 0.9030 | 0.0131 | 0.0118 | 1.000 | 0.0118 |
-| E: one hole of 1,000 / 1,001 ms | 0.9942 / 1.0008 | 1.000 / 0.993 | 0.9942 / 0.9942 | 1.000 | 0.9942 / 0.9942 |
-| F: 10 Hz runs, assumed 5 Hz | 1.0004 | 0.0164 | 0.0164 | 1.000 | 0.0328 |
-| G: a 60 s run, window = run | 1.0017 | 0.9983 | 1.0000 | 1.000 | 1.0000 |
-| H: 30 s non-finite inside 120 s | 1.0011 | 0.7492 | 0.7500 | 1.000 | 0.7500 |
-| I: a 4.95 Hz clock, 120 s | 1.0008 | 0.9991 | 0.9900 | 1.000 | 0.9900 |
+| Fixture | P | P share | A |
+|---|---|---|---|
+| A: two 60 s runs at 5 Hz, 10 % loss, 2 h silence | 0.9038 | 0.0163 | 0.0148 |
+| B: A + one stray sample | 0.9038 | 0.0163 | 0.0148 |
+| C: A + a 60 s irregular run | 0.9038 | 0.0163 | 0.0213 |
+| D: A + 30 min leading silence | 0.9030 | 0.0131 | 0.0118 |
+| E: one hole of 1,000 / 1,001 ms | 0.9942 / 1.0008 | 1.000 / 0.993 | 0.9942 / 0.9942 |
+| F: 10 Hz runs, assumed 5 Hz | 1.0004 | 0.0164 | 0.0328 |
+| G: a 60 s run, window = run | 1.0017 | 0.9983 | 1.0000 |
+| H: 30 s non-finite inside 120 s | 1.0011 | 0.7492 | 0.7500 |
+| I: a 4.95 Hz clock, 120 s | 1.0008 | 0.9991 | 0.9900 |
 
-Reading it: P's denominator follows the observed runs, so a long silence
-moves its share, not its completeness; M fills silence with neighbouring
-rates, so its completeness tracks the window and one stray sample (B) or an
-irregular run (C) moves it; A divides by the whole window at the assumed
-rate, so it follows canonical coverage and doubles when the assumption is
-half the true rate (F).
+P's denominator follows the observed runs, so a long silence moves its share,
+not its completeness. A divides by the whole window at the assumed rate and
+doubles when the assumption is half the true rate (F).
 
 **Ambiguous zeros (L24).** An exact zero is valid, so the measures above are
 acquisition-based: they count it as a delivered sample (measures 1-3 alike).
@@ -414,37 +369,56 @@ Its exclusion is a feature-eligibility choice, shown by the eligible
 variants. The ambiguous-zero part `Vb - Eb` is 0 when the footer's
 `exclude_ambiguous_zero` is false; `n_native_ambiguous_zero` counts the
 valid zeros in any state whatever the setting. An epoch of zeros alone reads
-completeness 1, eligible completeness 0 and canonical coverage 0
+completeness 1, eligible completeness 0 and occupancy 0
 ([evidence.md](evidence.md), Exact zeros).
-Canonical coverage (section 5) is eligibility-based by construction and
-unchanged. `acc_runs.n_timing_*` are never added to any
+Occupancy (section 5) is eligibility-based by construction. `acc_runs.n_timing_*` are never added to any
 count (preprocessing.md 7).
 
 **Intervals bridging missing samples (L5).** A pair of consecutive
 *feature-eligible* rows of one signal segment with
 `bridges_missing(dt, P, factor)` (preprocessing.md 7), counted with its
 length at the epoch of the later row. A row that is not eligible between
-them counts as missing, as in grid provenance.
-Every gap-filled grid slot lies inside such an interval, but the counts are
-of intervals, not slots or samples: the shortfall is the missing count.
+them counts as missing. The counts are of intervals, not samples: the
+shortfall is the missing count.
 
-## 5. Canonical grid coverage
+## 5. Occupancy and supported pairs
 
-`G = ceil(b / 200) - ceil(a / 200)` slots for `[a, b)` = epoch ∩ W, never
-counted from rows. Grid rows in W are counted by provenance category
-(`acc_grid_5hz`): slot assigned (3), interpolated supported (4) and
-gap-filled (5), filtered supported and gap-filled (6), filter edge (7);
-missing (8) is `G` minus present.
+Two separate measures. Neither replaces the other, neither moves, repeats or
+creates a reading, and neither changes a feature value.
 
-    canonical coverage = (slot_assigned + interp_supported + filtered_supported) / G
+**Occupancy.** Half-open 200 ms bins `[200 k, 200 (k + 1))` in UTC ms, a
+diagnostic only. For `[a, b)` = epoch ∩ W, `n_slots_expected` is the number of
+bins wholly inside `[a, b)`, 50 in a full 10 s epoch, computed from the bounds
+and never from rows. `n_slots_occupied` counts each expected bin that holds an
+eligible reading once. Further readings in it are `n_slot_collisions`, and
+eligible readings in a bin the window cuts are `n_eligible_cut_slot`; the
+three add to `n_native_eligible`. All of these readings still enter the
+features. An empty bin stays empty.
 
-Gap-filled slots never count as observed. Supported, gap-filled, edge and
-missing shares sum to 1. `n_grid_unavailable` counts the missing slots
-inside segments with a `grid_unavailable_reason` (half-open, minus slots of a
-neighbouring grid span), and is checked ≤ missing per epoch (L7).
-`filter_gap_weight_sum` sums `filter_gap_weight` over category 6 only, and
-`n_grid_filtered_supported_weighted` counts supported filtered slots with a
-weight > 0 (L8); no threshold applies to either.
+    slot_occupancy = n_slots_occupied / n_slots_expected     (NA when no whole bin fits)
+
+*Phase.* Occupancy depends on where the timestamps lie in the bins. A complete
+5 Hz recording 100 ms into the bins fills 50 of 50. The same recording on the
+bin edges with ±8 ms jitter puts some readings in the bin before: about 37 of
+50 bins are occupied while nothing is missing (test
+`test_jitter_at_a_bin_edge_costs_occupancy_not_support`). A low occupancy with
+a full reading count and full supported time is therefore a phase effect, not
+loss.
+
+**Supported pairs.** Consecutive eligible readings of one segment, in a
+segment at an established 5 Hz (nominal rate 4.5-5.5 Hz), 150-250 ms apart,
+both ends included. `n_supported_pairs` counts a pair at the epoch of its
+later reading. `supported_pair_ms` is the pair's time inside each epoch, cut
+at epoch edges, so no ms counts twice. A 400 ms interval gives none, and no
+value is assigned to it.
+
+*Worked case* (test `test_the_1400_ms_window_of_an_established_5_hz_recording`):
+readings at 0, 200, 400, 600, 1000 and 1200 ms of a 1,400 ms window give 6 of
+7 bins, 4 supported pairs and 800 ms. The original jerk has 5 pairs, because
+its own rule accepts intervals under 500 ms.
+
+`inactive_duration` uses the same 150-250 ms rule but accepts only a nominal
+rate of exactly 5 Hz ([inactivity.md](inactivity.md)).
 
 ## 6. Histograms, gaps and the longest stretch
 
@@ -532,8 +506,8 @@ full and still blocks through `sampling.block_stats`;
 `UNIT_MIN_STILL_BLOCKS` is the least number of still blocks for the sphere
 fit; `bridges_missing` with `support_period_factor` locates missing-sample
 intervals; `max_gap_ms` bounds the interval histogram and is the
-hole/silence line. The gap policy and the rate provenance are conventions,
-not thresholds (L22). The settings, `CAL_SPHERE_AXIS_G`,
+hole/silence line. The rate provenance is a convention, not a threshold (L22). The 150-250 ms
+pair rule is `JITTER_TOL_REL`, and the 4.5-5.5 Hz band is `RATE_TOL_REL`. The settings, `CAL_SPHERE_AXIS_G`,
 `SEGMENT_GAP_EDGES_MS` and `QUALITY_CODE_VERSION` are in the footer and in
 `quality_config_hash`.
 
@@ -552,13 +526,12 @@ not thresholds (L22). The settings, `CAL_SPHERE_AXIS_G`,
   the run's end half-cells are clipped: completeness can read up to about 1
   sample high per record. Cohort runs should pass explicit windows.
 - **Window-end sliver.** A run's support ends half a period past its end
-  samples, so up to P/2 at each window end is rate-unknown time under no
-  carry (fixture G: 1.0017, share 0.9983).
+  samples, so up to P/2 at each window end is rate-unknown time (fixture G: 1.0017, share 0.9983).
 - **Values above 1.** Measure 1 can exceed 1 by up to about half a sample
   at each window end, where a run's support is clipped (fixtures E, G, H),
   and by more when a second device adds rows (below). Figures and captions show such
   values as they are, never clipped, with the rate-known share and
-  canonical coverage beside them.
+  occupancy beside them.
 - **The `max_gap_ms` jump.** Measure 1 jumps by about `(gap - P) x f`
   samples where a hole crosses `max_gap_ms` (section 3).
 - **Rows off the timeline.** A long stretch of non-finite or multi-source
@@ -568,9 +541,6 @@ not thresholds (L22). The settings, `CAL_SPHERE_AXIS_G`,
   per-interval rates are not supported.
 - **Assumed rates.** Measure 3 is only as good as the assumption: an assumed
   5 Hz on a 10 Hz record reads twice the true value (fixture F).
-- **Midpoint carry (sensitivity only).** Carried time depends on the
-  neighbouring runs; extending a record can change it, and one stray sample
-  in a long silence halves the carried share (section 3).
 - **Epoch-edge noise.** A 10 s epoch at 5 Hz expects 50 samples; jitter
   moves a sample across an edge, so per-epoch counts read ±1. The error has
   zero mean and cancels in sums, which is why ratios are formed after
@@ -579,21 +549,11 @@ not thresholds (L22). The settings, `CAL_SPHERE_AXIS_G`,
 - **Clock resolution.** A clock offset under about 0.5 ms per period (±2.5 %
   at 50 Hz, ±5 % at 100 Hz) reads as delivery shortfall, not as
   `shortfall_clock` (section 4).
-- **Level-4 rates behind measures 4, 6 and 7.** A `too_short` run (fewer
-  than 20 intervals) takes a borrowed rate (the nearest run of its recording
-  segment, else a binned run up to `RATE_BORROW_MAX_MS` = 1 h away) or the
-  device's declared rate (preprocessing.md 3). That rate sets its time
-  state and its grid path, so whether its time is rate-unknown (measure 6)
-  and whether its slots are supported (measure 4) or missing and
-  unavailable (measure 7). Synthetic: a 2 s burst at 5 Hz alone in a 10 min
-  window reads coverage 0, 10 unavailable slots and 600,000 ms rate-unknown
-  with no metadata, and coverage 0.0033, 10 supported slots and 598,000 ms
-  with `declared_sampling_hz = 5` (`test_declared_rate_reaches_grid_measures`);
-  a binned run 50 min earlier lends its rate in the same way. Measures 1-3
-  and the rate-known share are not affected. With heavy loss at 5 Hz most
-  samples sit in `too_short` runs (preprocessing.md 3), so the effect need
-  not be small. A labelled option to withhold the grid of borrowed or
-  declared runs is not offered.
+- **Occupancy depends on phase** (section 5).
+- **Level-4 rates behind measures 6 and 7.** A `too_short` run (fewer than 20
+  intervals) takes a borrowed or declared rate (preprocessing.md 3). That rate
+  sets its time state and whether its pairs are supported. Occupancy, measures
+  1-3 and the rate-known share are not affected.
 - **Jitter and irregular runs.** The bounds of the missing-sample rule and
   the shortfall under jitter are in preprocessing.md 7. An uncertain run's
   rate is measured from its own samples, so it absorbs loss and a slow
@@ -607,7 +567,7 @@ not thresholds (L22). The settings, `CAL_SPHERE_AXIS_G`,
   undetected second device can make measure 1 read above 1, about 1 or NA,
   never clipped, and a high `same_ms_conflict_share` suggests one on the
   same phase; a detected device's time is `multi_source`, out of the
-  denominator and of canonical coverage.
+  denominator and of occupancy.
 - **Calibration.** A record that never turns through enough orientations
   gives no fit. Slowly turning blocks pass the still test and bias the RMS
   and gain, not the median ([evidence.md](evidence.md)).

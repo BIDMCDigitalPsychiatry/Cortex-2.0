@@ -3,22 +3,20 @@
 The study tables are derived summaries: counts, ten-second epoch values and
 window values. They are checked with the package's ``tables.check_table`` and
 written with the package's ``cortex2.acc`` footer and run stamp. Raw samples
-and native or grid arrays are never written.
+and native arrays are never written.
 
 The schemas live here, not in ``canonical/schemas.py``, so the shared schema
 list stays as it is. :func:`study_schema` is the registry extension.
 
-:class:`AccProductStore` keeps the layout, keys and atomic folder swap of the
-shared ``io.products.ProductStore`` and replaces only how a table is written
-and read, so every saved table carries its footer and is verified on reuse.
+:class:`AccProductStore` is the shared ``io.checkpoints.CheckedProductStore``
+with this module's way to write and read a table, so every saved table carries
+its footer and is verified on reuse.
 """
 
 from __future__ import annotations
 
 import itertools
 import json
-import os
-import shutil
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -28,6 +26,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from cortex2_engine.accelerometer.features import AVAILABILITY, REASONS
+from cortex2_engine.accelerometer.quality import MISSINGNESS_STATES
 from cortex2_engine.accelerometer.sampling import INVALID_REASONS
 from cortex2_engine.accelerometer.study.memory import BYTES_PER_TABLE_ROW
 from cortex2_engine.accelerometer.tables import (
@@ -36,25 +35,37 @@ from cortex2_engine.accelerometer.tables import (
     check_table,
 )
 from cortex2_engine.canonical.schemas import load_schema
-from cortex2_engine.canonical.storage import sha256_file
-from cortex2_engine.io.products import RECORD_NAME, ProductStore, digest
+from cortex2_engine.io.checkpoints import (
+    CheckedProductStore,
+    belongs_to,  # noqa: F401 - imported from here by callers
+    words_of,  # noqa: F401
+)
+from cortex2_engine.quality.common_fields import (
+    ACCOUNTING_FIELDS,
+    CATEGORIES,
+    PROCESSING_STATUSES,
+    SOURCE_STATUSES,
+    SUPPORT_STATES,
+    WINDOW_FIELDS,
+    dtypes,
+    nullable,
+)
+from cortex2_engine.windows.intervals import (
+    INTERVAL_CLASS_FIELDS,
+    SUPPORT_STATUSES,
+    TIMING_FIELDS,
+)
 
-STUDY_SCHEMA_VERSION = "1.1"
+STUDY_SCHEMA_VERSION = "2.2"
 #: Part of every stage key. Increment when a study table changes for the same
 #: inputs and settings.
-STUDY_CODE_VERSION = "accs-2.0"
+STUDY_CODE_VERSION = "accs-3.2"
+#: Folder under a study's output folder. Products of the retired 5 Hz grid are
+#: in ``accelerometer/``; they are never read, reused or replaced from here.
+OUTPUT_FOLDER = "accelerometer_observed"
 
 EPISODE_KEYS = ("study_id", "participant_id", "episode_id")
 DEVICE_KEYS = (*EPISODE_KEYS, "device_id")
-MISSINGNESS_STATES = (
-    "outside_grid",
-    "complete",
-    "partial",
-    "unsupported",
-    "no_samples",
-    "invalid_only",
-    "valid_without_grid",
-)
 SOURCE_STATES = (
     "observed",
     "only_unusable_observations",
@@ -65,7 +76,7 @@ SOURCE_STATES = (
 )
 OBSERVATION_STATES = (
     "observed",
-    "valid_without_support",
+    "valid_not_eligible",
     "only_unusable_observations",
     "no_observation",
     "not_processed",
@@ -82,13 +93,15 @@ WINDOW_REASONS = (
     "not_processed",
     *OBSERVATION_STATES[5:],
 )
+RULE_STATUSES = ("study_rule", "candidate")
+RULE_RESULTS = ("passed", "failed", "unavailable", "unassessed")
 ELIGIBILITY_REASONS = (
-    "eligible",
+    "rule_passed",
     "partial_epoch",
     "rate_not_binned",
     "other_rate",
     "value_unavailable",
-    "low_slot_coverage",
+    "low_occupancy",
     "low_input_count",
     "low_pair_time",
 )
@@ -126,16 +139,15 @@ def _quality_epoch() -> dict:
         "other_rate": _B,
         **package,
         "state": _C,
-        "n_expected": "int32",
-        "n_supported": "int32",
-        "n_gap_filled": "int32",
-        "n_filter_edge": "int32",
-        "n_missing": "int32",
-        "coverage": _F,
+        "n_slots_empty": "int32",
+        "slot_occupancy": _F,
         "empty_onset": _B,
     }
     return _schema(
-        "quality_epoch", columns, ["coverage"], {"state": list(MISSINGNESS_STATES)}
+        "quality_epoch",
+        columns,
+        ["slot_occupancy"],
+        {"state": list(MISSINGNESS_STATES)},
     )
 
 
@@ -221,6 +233,10 @@ def _schemas() -> dict[str, dict]:
                 "device_column_present": _B,
                 "n_rows_without_device": _I,
                 "n_devices": _I,
+                "n_unknown_sources": _I,
+                "n_unknown_overlaps": _I,
+                "n_unknown_duplicates": _I,
+                "n_joins_withheld": _I,
                 "boundary_status": _C,
                 "boundary_known": _B,
                 "source_start_ms": _N,
@@ -246,6 +262,10 @@ def _schemas() -> dict[str, dict]:
                 "device_column_present": _B,
                 "n_rows_without_device": _I,
                 "n_devices": _I,
+                "n_unknown_sources": _I,
+                "n_unknown_overlaps": _I,
+                "n_unknown_duplicates": _I,
+                "n_joins_withheld": _I,
             },
         ),
         _schema(
@@ -253,6 +273,8 @@ def _schemas() -> dict[str, dict]:
             {
                 **_DEVICE,
                 "device_state": _C,
+                "device_evidence": _C,
+                "source_files": _C,
                 "block_policy": _C,
                 "unit_run_id": _C,
                 "n_blocks": _I,
@@ -337,11 +359,10 @@ def _schemas() -> dict[str, dict]:
                 "availability": _C,
                 "reason": _C,
                 "n_used": "int32",
-                "n_gap_filled": "Int32",
                 "pair_ms": _N,
                 "n_short_pairs": "Int32",
             },
-            ["value", "reason", "n_gap_filled", "pair_ms", "n_short_pairs"],
+            ["value", "reason", "pair_ms", "n_short_pairs"],
             {"availability": list(AVAILABILITY), "reason": list(FEATURE_REASONS)},
         ),
         _schema(
@@ -360,12 +381,13 @@ def _schemas() -> dict[str, dict]:
                 "n_epochs_processed": _N,
                 **state_counts,
                 "n_empty_onsets": _N,
-                "n_grid_expected": _N,
-                "n_grid_supported": _N,
-                "n_grid_gap_filled": _N,
-                "n_grid_filter_edge": _N,
-                "n_grid_missing": _N,
-                "slot_coverage": _F,
+                "n_slots_expected": _N,
+                "n_slots_occupied": _N,
+                "n_slots_empty": _N,
+                "n_slot_collisions": _N,
+                "slot_occupancy": _F,
+                "n_supported_pairs": _N,
+                "supported_pair_ms": _N,
                 "n_native_rows": _N,
                 "n_native_valid": _N,
                 "n_native_invalid": _N,
@@ -379,12 +401,13 @@ def _schemas() -> dict[str, dict]:
                 "n_epochs_processed",
                 *state_counts,
                 "n_empty_onsets",
-                "n_grid_expected",
-                "n_grid_supported",
-                "n_grid_gap_filled",
-                "n_grid_filter_edge",
-                "n_grid_missing",
-                "slot_coverage",
+                "n_slots_expected",
+                "n_slots_occupied",
+                "n_slots_empty",
+                "n_slot_collisions",
+                "slot_occupancy",
+                "n_supported_pairs",
+                "supported_pair_ms",
                 "n_native_rows",
                 "n_native_valid",
                 "n_native_invalid",
@@ -416,11 +439,20 @@ def _schemas() -> dict[str, dict]:
                 **_DEVICE,
                 "epoch_start_ms": _I,
                 "profile": _C,
+                "rule_version": _C,
+                "rule_status": _C,
                 "target": _C,
-                "is_eligible": _B,
+                "is_computable": _B,
+                "rule_result": _C,
+                "is_eligible": "boolean",
                 "reason": _C,
             },
-            allowed={"reason": list(ELIGIBILITY_REASONS)},
+            ["is_eligible"],
+            {
+                "reason": list(ELIGIBILITY_REASONS),
+                "rule_status": list(RULE_STATUSES),
+                "rule_result": list(RULE_RESULTS),
+            },
         ),
         _schema(
             "eligibility_window",
@@ -428,17 +460,23 @@ def _schemas() -> dict[str, dict]:
                 **_WINDOW,
                 "profile": _C,
                 "rule_version": _C,
+                "rule_status": _C,
                 "target": _C,
                 "measure_id": _C,
                 "unit": _C,
                 "expected_epochs": _F,
-                "n_epochs_eligible": _N,
+                "n_epochs_passed": _N,
                 "epoch_coverage": _F,
                 "value": _F,
+                "rule_result": _C,
                 "is_eligible": "boolean",
                 "reason": _C,
             },
-            ["n_epochs_eligible", "epoch_coverage", "value", "is_eligible"],
+            ["n_epochs_passed", "epoch_coverage", "value", "is_eligible"],
+            {
+                "rule_status": list(RULE_STATUSES),
+                "rule_result": list(RULE_RESULTS),
+            },
         ),
         _schema(
             "context_day",
@@ -482,6 +520,43 @@ def _schemas() -> dict[str, dict]:
             },
             ["stream_error"],
         ),
+        # Comparable summaries. Their fields are defined in shared code and carry
+        # versions of their own.
+        _schema(
+            "timing",
+            {
+                **_DEVICE,
+                **dtypes(TIMING_FIELDS),
+                "n_exact_repeats": _I,
+                "n_conflicts": _I,
+                "n_time_reversals": _I,
+            },
+            nullable(TIMING_FIELDS),
+        ),
+        _schema(
+            "timing_class",
+            {**_DEVICE, **dtypes(INTERVAL_CLASS_FIELDS)},
+            nullable(INTERVAL_CLASS_FIELDS),
+            {"support_status": list(SUPPORT_STATUSES)},
+        ),
+        _schema(
+            "common_window",
+            {**_WINDOW, **dtypes(WINDOW_FIELDS)},
+            nullable(WINDOW_FIELDS),
+            {
+                "category": list(CATEGORIES),
+                "source_status": list(SOURCE_STATUSES),
+                "processing_status": list(PROCESSING_STATUSES),
+                "support_status": list(SUPPORT_STATES),
+                "sensor_state": list(OBSERVATION_STATES),
+            },
+        ),
+        _schema(
+            "common_accounting",
+            {**_DEVICE, **dtypes(ACCOUNTING_FIELDS)},
+            nullable(ACCOUNTING_FIELDS),
+            {"category": list(CATEGORIES)},
+        ),
         _schema(
             "products",
             {
@@ -512,6 +587,10 @@ _BY_TABLE = {
     "eligibility_epoch": "eligibility_epoch",
     "context_day": "context_day",
     "context_state": "context_state",
+    "timing": "timing",
+    "timing_class": "timing_class",
+    "common_window": "common_window",
+    "common_accounting": "common_accounting",
     "products": "products",
 }
 _BY_PREFIX = {
@@ -666,161 +745,53 @@ def write_study_parts(
 
 
 def read_study_table(path: Path) -> tuple[pd.DataFrame, dict]:
-    """Reads a study table and its footer; refuses a file without one."""
+    """Reads a study table and its footer.
+
+    Raises:
+        ValueError: The file has no footer, or is of another schema version.
+            Tables of version 1 rest on reconstructed samples.
+    """
     table = pq.read_table(path)
     meta = table.schema.metadata or {}
     if METADATA_KEY not in meta:
         raise ValueError(f"{path} has no {METADATA_KEY.decode()} footer metadata")
     footer = json.loads(meta[METADATA_KEY])
-    df = table.to_pandas()
-    if footer.get("schema_version") == STUDY_SCHEMA_VERSION:
-        # A word column without a word comes back untyped.
-        df = conform(df, footer["table"])
+    if footer.get("schema_version") != STUDY_SCHEMA_VERSION:
+        raise ValueError(
+            f"{Path(path).name} has study schema {footer.get('schema_version')!r}; this "
+            f"version reads {STUDY_SCHEMA_VERSION!r} only. Run the study again."
+        )
+    # A word column without a word comes back untyped.
+    df = conform(table.to_pandas(), footer["table"])
     df.attrs = {} if footer.get("run_id") is None else {RUN_ID_ATTR: footer["run_id"]}
     return df, footer
 
 
-def words_of(column: pd.Series) -> set[str]:
-    """The distinct words of a column, without building a text column."""
-    if isinstance(column.dtype, pd.CategoricalDtype):
-        codes = pd.unique(column.cat.codes)
-        return {str(column.cat.categories[c]) for c in codes if c >= 0}
-    return {str(word) for word in column.dropna().unique()}
+class AccProductStore(CheckedProductStore):
+    """Saved stages whose tables keep the accelerometer footer and run stamp."""
 
+    bytes_per_row = BYTES_PER_TABLE_ROW
 
-def belongs_to(
-    table: pd.DataFrame, identity: Mapping[str, str], devices: set[str] | None = None
-) -> bool:
-    """Whether every row carries this identity and one of these devices."""
-    for column, word in identity.items():
-        if column in table and words_of(table[column]) - {str(word)}:
-            return False
-    if devices is not None and "device_id" in table:
-        return words_of(table["device_id"]) <= devices
-    return True
+    def write_table(self, table, path, name, footer) -> None:
+        if footer["run_id"] is None:
+            table.attrs.pop(RUN_ID_ATTR, None)
+        else:
+            table.attrs[RUN_ID_ATTR] = footer["run_id"]
+        write_study_table(table, path, name, footer)
 
+    def read_table(self, path):
+        return read_study_table(path)
 
-class AccProductStore(ProductStore):
-    """Saved stages whose tables keep the accelerometer footer and run stamp.
+    def schema_version(self, name: str) -> str:
+        return study_schema(name)["version"]
 
-    Layout, as the shared store:
-        root/<stage>/<unit token>/<table>.parquet
-        root/<stage>/<unit token>/record.json
+    def code_version(self) -> str:
+        return STUDY_CODE_VERSION
 
-    A unit is one identity: study, participant, source and episode. The tables
-    must carry the identity they are asked for, or they are not reused.
-    """
-
-    def record(self, stage: str, unit_id: str) -> dict | None:
-        """The saved record of a stage, whatever its key, or None."""
-        try:
-            return json.loads((self.folder(stage, unit_id) / RECORD_NAME).read_text())
-        except (OSError, ValueError):
-            return None
-
-    def load(
-        self,
-        stage: str,
-        unit_id: str,
-        dependencies: dict,
-        *,
-        identity: Mapping[str, str] | None = None,
-        devices: set[str] | None = None,
-        memory=None,
-    ):
-        """Returns the saved tables, or None if they cannot be reused.
-
-        Reuse needs the same key, intact files, footers that name this stage,
-        this key and the recorded run, and rows of the asked identity and
-        devices only.
-
-        Args:
-            stage, unit_id, dependencies: What to load.
-            identity: ``study_id``, ``participant_id`` and ``episode_id``.
-            devices: Devices the rows may belong to.
-            memory: Guard checked before a table is read.
-        """
-        record = self.record(stage, unit_id)
-        key = digest(dependencies)
-        if record is None or record.get("key") != key:
-            return None
-        folder = self.folder(stage, unit_id)
-        tables = {}
-        for name, saved in record["tables"].items():
-            path = folder / f"{name}.parquet"
-            if not path.exists() or sha256_file(path) != saved["sha256"]:
-                return None
-            if memory is not None:
-                memory.require(
-                    int(saved["rows"]) * BYTES_PER_TABLE_ROW, "reading a saved table"
-                )
-            try:
-                table, footer = read_study_table(path)
-            except ValueError:
-                return None
-            if (
-                footer.get("stage_key") != key
-                or footer.get("stage") != stage
-                or footer.get("run_id") != record.get("run_id")
-                or footer.get("schema_version") != study_schema(name)["version"]
-                or not belongs_to(table, identity or {}, devices)
-            ):
-                return None
-            tables[name] = table
-        return tables
-
-    def save(
-        self,
-        stage: str,
-        unit_id: str,
-        dependencies: dict,
-        tables: dict[str, pd.DataFrame],
-        *,
-        run_id: str | None = None,
-        identity: Mapping[str, str] | None = None,
-        memory=None,
-    ) -> str:
-        """Saves the tables of one stage atomically and returns their key."""
-        for name, table in tables.items():
-            if not belongs_to(table, identity or {}):
-                raise RuntimeError(f"{name} holds rows of another identity.")
-        folder = self.folder(stage, unit_id)
-        building = folder.with_name(f".{folder.name}.{os.getpid()}.tmp")
-        shutil.rmtree(building, ignore_errors=True)
-        building.mkdir(parents=True)
-        key = digest(dependencies)
-        record = {
-            "key": key,
-            "run_id": run_id,
-            "dependencies": dependencies,
-            "tables": {},
-        }
-        footer = {
-            "run_id": run_id,
-            "stage": stage,
-            "stage_key": key,
-            "study_code_version": STUDY_CODE_VERSION,
-        }
-        try:
-            for name, table in tables.items():
-                if run_id is None:
-                    table.attrs.pop(RUN_ID_ATTR, None)
-                else:
-                    table.attrs[RUN_ID_ATTR] = run_id
-                path = building / f"{name}.parquet"
-                if memory is not None:
-                    memory.require(len(table) * BYTES_PER_TABLE_ROW, "saving a table")
-                write_study_table(table, path, name, footer)
-                record["tables"][name] = {
-                    "rows": len(table),
-                    "sha256": sha256_file(path),
-                }
-            # The record is written last: without it, nothing is reused.
-            (building / RECORD_NAME).write_text(
-                json.dumps(record, indent=2, default=str) + "\n"
-            )
-            shutil.rmtree(folder, ignore_errors=True)
-            os.replace(building, folder)
-        finally:
-            shutil.rmtree(building, ignore_errors=True)
-        return key
+    def owner_columns(self, name: str) -> tuple[str, ...]:
+        schema = study_schema(name)
+        return tuple(
+            c
+            for c in DEVICE_KEYS
+            if c in schema["required"] and c not in schema["nullable"]
+        )

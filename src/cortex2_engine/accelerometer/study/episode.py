@@ -23,7 +23,7 @@ changed, so:
 * a new eligibility rule recomputes ``eligibility`` from saved epoch tables;
 * a new resolution or supplied window recomputes the window stages;
 * a measure that was never stored needs the rows again, because raw samples
-  and native or grid arrays are never saved. Stored measures are kept.
+  and native arrays are never saved. Stored measures are kept.
 
 The *source evidence* is what the inventory says about the listed files: how
 many there are, how many are empty or unreadable, and the declared source
@@ -38,6 +38,7 @@ a requested measure or the requested context is not stored.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -54,12 +55,19 @@ from cortex2_engine.accelerometer.study.blocks import (
     check_block,
     process_partition,
 )
+from cortex2_engine.accelerometer.study.common import (
+    common_window_table,
+    device_accounts,
+    reading_accounts,
+    rule_accounts,
+    state_accounts,
+    value_accounts,
+)
 from cortex2_engine.accelerometer.study.eligibility import (
     COMMON,
     eligibility_epoch_table,
     epoch_codes,
     measure_arrays,
-    range_sums,
     window_rule,
 )
 from cortex2_engine.accelerometer.study.ingest import (
@@ -67,15 +75,17 @@ from cortex2_engine.accelerometer.study.ingest import (
     UNKNOWN_DEVICE,
     EpisodeRows,
     RawReadNotAllowed,
-    can_hold_rows,
     read_episode_rows,
 )
+from cortex2_engine.accelerometer.study.inputs import StudyInputs, link_inputs
 from cortex2_engine.accelerometer.study.measures import MEASURES, ORIGINAL_JERK
 from cortex2_engine.accelerometer.study.memory import (
+    BYTES_PER_COUNTED_ROW,
     BYTES_PER_TABLE_ROW,
     MemoryGuard,
     PeakSampler,
     guard_for,
+    window_bytes,
 )
 from cortex2_engine.accelerometer.study.profile import (
     EPOCH_MS,
@@ -99,14 +109,18 @@ from cortex2_engine.accelerometer.study.windows import (
     WINDOW_COLUMNS,
     build_windows,
     epoch_ranges,
-    pooled,
     supplied_for,
 )
 from cortex2_engine.accelerometer.tables import RUN_ID_ATTR, config_hash
 from cortex2_engine.canonical.episodes import DAY_MS
 from cortex2_engine.canonical.reader import EpisodeReader
-from cortex2_engine.io.products import code_digest, digest
+from cortex2_engine.io.checkpoints import StageKeys, stage_code_digest
+from cortex2_engine.io.products import digest
+from cortex2_engine.io.source_files import input_files
+from cortex2_engine.io.study_tables import STUDY_INPUT_VERSION
+from cortex2_engine.quality.common_fields import declared_availability
 from cortex2_engine.quality.source_availability import resolve_source_boundary
+from cortex2_engine.windows.pooling import equal_bin_means, pooled, ratio
 
 NO_DEVICE = "none"
 _TIME_STATES = (
@@ -114,9 +128,16 @@ _TIME_STATES = (
     "run_binned",
     "run_uncertain",
     "run_rate_unknown",
-    "gap_carried",
-    "gap_carried_uncertain",
     "gap_rate_unknown",
+)
+# Epoch columns a window sums as they are.
+_SUMMED = (
+    "n_slots_expected",
+    "n_slots_occupied",
+    "n_slots_empty",
+    "n_slot_collisions",
+    "n_supported_pairs",
+    "supported_pair_ms",
 )
 _MISSING_SOURCE = ("no_source_file", "source_unreadable", "source_empty")
 _UNKNOWN_BOUNDARY = {
@@ -124,6 +145,10 @@ _UNKNOWN_BOUNDARY = {
     "source_start_ms": None,
     "source_end_ms": None,
 }
+# Columns that are needed to count outcomes.
+_VALUE = ("measure_id", "value", "reason")
+_RULE = ("profile", "target", "reason")
+_WINDOW_KEYS = (*DEVICE_KEYS, "resolution", "window_id", "start_ms", "end_ms")
 _NO_ORDER = {
     "n_files_delivering": 0,
     "n_file_pairs_overlapping": 0,
@@ -145,22 +170,49 @@ def stage_code() -> dict[str, str]:
         return [here / name for name in names]
 
     return {
-        "schema": code_digest(study("tables.py")),
-        "ingest": code_digest(
+        "schema": stage_code_digest(
+            [*study("tables.py"), engine / "io" / "checkpoints.py"]
+        ),
+        "ingest": stage_code_digest(
             [
-                *study("ingest.py"),
+                *study("ingest.py", "continuity.py"),
                 engine / "adapters" / "mindlamp_manifest.py",
                 engine / "canonical" / "reader.py",
                 engine / "io" / "read_audit.py",
+                engine / "io" / "source_files.py",
             ]
         ),
-        "quality": code_digest([*sorted(package.glob("*.py")), *study("blocks.py")]),
-        "features": code_digest(study("replay.py", "measures.py")),
-        "context": code_digest(study("episode.py")),
-        "windows": code_digest(
-            [*study("windows.py", "episode.py"), engine / "windows" / "local_time.py"]
+        "quality": stage_code_digest(
+            [
+                *sorted(package.glob("*.py")),
+                *study("blocks.py", "common.py"),
+                engine / "windows" / "intervals.py",
+            ]
         ),
-        "eligibility": code_digest(study("eligibility.py", "windows.py", "episode.py")),
+        "features": stage_code_digest(study("replay.py", "measures.py")),
+        "context": stage_code_digest(study("episode.py")),
+        "windows": stage_code_digest(
+            [
+                *study("windows.py", "episode.py", "inputs.py"),
+                engine / "windows" / "local_time.py",
+                engine / "windows" / "bounds.py",
+                engine / "io" / "study_inputs.py",
+                engine / "windows" / "study_dates.py",
+                engine / "windows" / "analysis_windows.py",
+                engine / "windows" / "intervals.py",
+                engine / "windows" / "pooling.py",
+                engine / "quality" / "common_fields.py",
+                engine / "io" / "source_intervals.py",
+                engine / "io" / "study_links.py",
+                engine / "io" / "study_tables.py",
+            ]
+        ),
+        "eligibility": stage_code_digest(
+            [
+                *study("eligibility.py", "windows.py", "episode.py"),
+                engine / "windows" / "pooling.py",
+            ]
+        ),
     }
 
 
@@ -169,27 +221,11 @@ def boundary_columns(
 ) -> tuple[np.ndarray, pd.arrays.IntegerArray]:
     """Declared-source status and available time of many windows at once.
 
-    The same rule as ``quality.source_availability.classify_source_interval``
-    and ``source_interval_overlap``, for arrays. An unknown boundary gives no
-    available time rather than a guess from observed samples.
+    :func:`quality.common_fields.declared_availability` for a resolved boundary.
     """
-    low, high = boundary.get("source_start_ms"), boundary.get("source_end_ms")
-    n = len(start)
-    if low is None and high is None:
-        status = np.full(n, "boundary_unknown", dtype=object)
-        available = pd.array([pd.NA] * n, dtype="Int64")
-    else:
-        status = np.full(n, "within_declared_boundary", dtype=object)
-        first, last = start, end
-        if low is not None:
-            status[end <= low] = "outside_declared_start"
-            first = np.maximum(start, low)
-        if high is not None:
-            status[start >= high] = "outside_declared_end"
-            last = np.minimum(end, high)
-        available = pd.array(np.maximum(last - first, 0), dtype="Int64")
-    status[end <= start] = "not_applicable"
-    return status, available
+    return declared_availability(
+        start, end, boundary.get("source_start_ms"), boundary.get("source_end_ms")
+    )
 
 
 def identity_digest(
@@ -239,7 +275,10 @@ class EpisodeResult:
     """Tables and status of one episode run.
 
     ``unit`` is the name of the episode in the product store; ``products``
-    lists the saved epoch tables as ``(table, member, folder)``.
+    lists the saved epoch tables as ``(table, member, folder)``. ``links``
+    says whose the episode and its windows are: ``episodes`` and ``windows``
+    (``docs/accelerometer/study_inputs.md``). ``study_inputs`` is what
+    ``run.json`` holds under that name: counts and settings, no identifier.
     """
 
     keys: dict[str, str]
@@ -249,6 +288,8 @@ class EpisodeResult:
     run_id: str | None = None
     unit: str = ""
     products: list[tuple[str, str, Path]] = field(default_factory=list)
+    links: dict[str, pd.DataFrame] = field(default_factory=dict)
+    study_inputs: dict[str, Any] = field(default_factory=dict)
 
 
 def _na(n: int, dtype: str = "Int64"):
@@ -291,11 +332,7 @@ def quality_window_table(
         "n_epochs_processed",
         *(f"n_state_{s}" for s in MISSINGNESS_STATES),
         "n_empty_onsets",
-        "n_grid_expected",
-        "n_grid_supported",
-        "n_grid_gap_filled",
-        "n_grid_filter_edge",
-        "n_grid_missing",
+        *_SUMMED,
         "n_native_rows",
         "n_native_valid",
         "n_native_invalid",
@@ -304,7 +341,7 @@ def quality_window_table(
     if quality is None:
         for name in counted:
             out[name] = _na(n)
-        out["slot_coverage"] = np.nan
+        out["slot_occupancy"] = np.nan
         state = np.full(n, absent, dtype=object)
     else:
 
@@ -322,29 +359,25 @@ def quality_window_table(
         for word in MISSINGNESS_STATES:
             out[f"n_state_{word}"] = total(words == word)
         out["n_empty_onsets"] = total(quality["empty_onset"])
-        expected = total(quality["n_expected"])
-        supported = total(quality["n_supported"])
-        out["n_grid_expected"] = expected
-        out["n_grid_supported"] = supported
-        out["n_grid_gap_filled"] = total(quality["n_gap_filled"])
-        out["n_grid_filter_edge"] = total(quality["n_filter_edge"])
-        out["n_grid_missing"] = total(quality["n_missing"])
+        for name in _SUMMED:
+            out[name] = total(quality[name])
         n_rows = total(rows)
         n_valid = total(rows - invalid)
         out["n_native_rows"] = n_rows
         out["n_native_valid"] = n_valid
         out["n_native_invalid"] = n_rows - n_valid
         out["processed_ms"] = total(quality["window_ms"])
-        # An undefined ratio stays missing: no expected slot, no coverage.
-        out["slot_coverage"] = np.where(
-            expected > 0, supported / np.where(expected > 0, expected, 1), np.nan
+        # An undefined ratio stays missing: no expected bin, no occupancy.
+        out["slot_occupancy"] = ratio(
+            out["n_slots_occupied"].to_numpy(), out["n_slots_expected"].to_numpy()
         )
+        n_eligible = total(quality["n_native_eligible"])
         state = np.select(
-            [b - a == 0, supported > 0, n_valid > 0, n_rows > 0],
+            [b - a == 0, n_eligible > 0, n_valid > 0, n_rows > 0],
             [
                 "not_processed",
                 "observed",
-                "valid_without_support",
+                "valid_not_eligible",
                 "only_unusable_observations",
             ],
             default="no_observation",
@@ -389,10 +422,7 @@ def feature_window_table(
         reason[:] = state
     else:
         value = arrays["value"]
-        have = np.isfinite(value)
-        count = pooled(have, a, b).astype(np.int64)
-        total = range_sums(np.where(have, value, 0.0), a, b)
-        out["value"] = np.where(count > 0, total / np.maximum(count, 1), np.nan)
+        out["value"], count = equal_bin_means(value, np.isfinite(value), a, b)
         out["n_epochs_available"] = count
         out["n_used"] = pooled(arrays["n_used"], a, b).astype(np.int64)
         pair = arrays["pair_ms"]
@@ -421,12 +451,31 @@ class AccEpisodeRunner:
         store: Where stages are saved.
         screen: Optional screen source with ``fingerprint(source_id)`` and
             ``events(episode_id)`` (``timestamp_ms``, ``event``).
-        supplied_windows: Optional table ``participant_id``, ``window_id``,
-            ``start_ms``, ``end_ms``.
-        source_intervals: Optional declared source boundaries, in the form
-            ``quality.source_availability.resolve_source_boundary`` reads.
+        supplied_windows: Optional analysis windows
+            (``windows.analysis_windows``): a DataFrame, or a CSV or Parquet
+            file.
+        source_intervals: Optional declared source boundaries
+            (``io.source_intervals``), likewise.
+        episode_links: Optional verified pairs of episode ids
+            (``io.study_links``), likewise.
+        all_episodes: Every episode of the study, such as the whole result of
+            ``study_episodes``. Needed for rows without an ``episode_id`` when
+            the reader has only some episodes or was built from other
+            episodes. Giving it states that it is complete. Episodes that
+            come from ``study_episodes`` accept only that same whole result.
+        inputs: Tables that were already read and linked for the reader's
+            episodes. The four tables above are then not given.
         memory: Guard of the run; one for this process and its children by
             default.
+
+    The tables are checked and linked here, before any file is read. A row
+    without an ``episode_id`` is linked only when its owner has one episode in
+    the whole study. The unchanged result of ``study_episodes`` for all
+    configured study periods shows that by itself; a part of it does not.
+    The caller's reader is not changed.
+
+    Raises:
+        StudyInputError: A table cannot be used.
     """
 
     def __init__(
@@ -438,84 +487,102 @@ class AccEpisodeRunner:
         screen=None,
         supplied_windows: pd.DataFrame | None = None,
         source_intervals: pd.DataFrame | None = None,
+        episode_links: pd.DataFrame | None = None,
+        all_episodes: pd.DataFrame | None = None,
+        inputs: StudyInputs | None = None,
         memory: MemoryGuard | None = None,
     ):
         if profile.time.timezone is None:
             raise ValueError("The profile needs a time zone.")
-        self.reader = reader
         self.adapter = reader.adapter
         self.profile = profile
         self.store = store
         self.screen = screen
-        self.supplied_windows = supplied_windows
-        self.source_intervals = source_intervals
+        tables = {
+            "supplied_windows": supplied_windows,
+            "source_intervals": source_intervals,
+            "episode_links": episode_links,
+            "all_episodes": all_episodes,
+        }
+        if inputs is None:
+            inputs = link_inputs(
+                reader.episodes,
+                profile.time,
+                study_id=self.adapter.study_id,
+                **tables,
+            )
+        elif any(t is not None for t in tables.values()):
+            raise ValueError("Give either linked inputs or the tables, not both.")
+        self.inputs = inputs
+        # A copy of the caller's reader with the validated bounds: the same
+        # adapter and rows, and one meaning of an episode from here on.
+        self.reader = copy.copy(reader)
+        self.reader.episodes = inputs.normalized(reader.episodes)
         self.memory = memory or guard_for(profile.computation)
 
     # Dependencies ------------------------------------------------------------
 
     def _boundary(self, episode_id: str) -> dict:
-        if self.source_intervals is None:
+        intervals = self.inputs.intervals_of(episode_id)
+        if intervals is None:
             return dict(_UNKNOWN_BOUNDARY)
-        found = resolve_source_boundary(
-            self.source_intervals, episode_id=episode_id, stream=STREAM
+        found = resolve_source_boundary(intervals, episode_id=episode_id, stream=STREAM)
+        out = {k: found[k] for k in _UNKNOWN_BOUNDARY}
+        # A row without any bound was supplied, and says nothing about time.
+        # The link table keeps it with its source.
+        out["boundary_known"] = not (
+            out["source_start_ms"] is None and out["source_end_ms"] is None
         )
-        return {k: found[k] for k in _UNKNOWN_BOUNDARY}
+        return out
 
     def _input(self, source_id: str, lo: int, hi: int) -> tuple[list, pd.DataFrame]:
         """The files that can hold rows of the episode, in read order.
 
         A file that is empty, unreadable, derived or wholly outside the
         episode delivers no row, so it is no input of the signal stages. Its
-        part is in the source evidence.
+        part is in the source evidence. The adapter refuses an inventory that
+        does not hold before anything here rests on it.
         """
         records = self.adapter.source_records(source_id)
-        files = [
-            {
-                "source": digest(r["source_file"]),
-                "size_bytes": int(r["size_bytes"]),
-                "modified_ns": int(r["modified_ns"]),
-                "source_priority": int(r.get("source_priority", 0)),
-                "order_key": int(r["order_key"]),
-            }
-            for r in records.to_dict("records")
-            if can_hold_rows(r, lo, hi)
-        ]
+        files = input_files(records, lo, hi, name_of=digest)
         return files, records
 
-    def _base(self, identity: dict) -> dict:
-        return {
-            "study_code": STUDY_CODE_VERSION,
-            "schema": stage_code()["schema"],
-            "identity": digest(identity),
-        }
+    def _keys(self, identity: dict) -> StageKeys:
+        code = stage_code()
+        return StageKeys(
+            {
+                "study_code": STUDY_CODE_VERSION,
+                "schema": code["schema"],
+                "identity": digest(identity),
+            },
+            code,
+        )
 
     def _ingest_dependencies(self, identity: dict, files: list) -> dict:
-        return {
-            **self._base(identity),
-            "stage": "ingest",
-            "code": stage_code()["ingest"],
-            "input": files,
-            "episode": [identity["start_ms"], identity["end_ms"]],
+        return self._keys(identity).record(
+            "ingest",
+            "ingest",
+            input=files,
+            episode=[identity["start_ms"], identity["end_ms"]],
             # The chunk size bounds memory and never changes a result.
-            "ingestion": self.profile.ingestion.model_dump(exclude={"chunk_rows"}),
-        }
+            ingestion=self.profile.ingestion.model_dump(exclude={"chunk_rows"}),
+        )
 
     def _dependencies(
         self, identity, ingest: dict, kind: str, evidence, supplied, screen_key
     ) -> dict:
-        p, code = self.profile, stage_code()
-        base = self._base(identity)
-        quality = {
-            **base,
-            "stage": "quality",
-            "code": code["quality"],
-            "ingest": digest(ingest),
-            "rows": kind,
-            "signal": p.signal.model_dump(),
-        }
+        p, keys = self.profile, self._keys(identity)
+        quality = keys.record(
+            "quality",
+            "quality",
+            ingest=digest(ingest),
+            rows=kind,
+            signal=p.signal.model_dump(),
+        )
         quality_key = digest(quality)
         windows = {
             "evidence": evidence,
+            "inputs": STUDY_INPUT_VERSION,
             "time": p.time.model_dump(),
             "supplied": None
             if supplied is None
@@ -523,53 +590,42 @@ class AccEpisodeRunner:
         }
         out = {"quality": quality, "features": {}, "windows": {}}
         for measure in MEASURES:
-            feature = {
-                **base,
-                "stage": f"features.{measure}",
-                "code": code["features"],
-                "quality": quality_key,
-                "version": REPLAY_VERSION
+            feature = keys.record(
+                f"features.{measure}",
+                "features",
+                quality=quality_key,
+                version=REPLAY_VERSION
                 if measure == ORIGINAL_JERK
                 else FEATURE_CODE_VERSION,
-            }
+            )
             out["features"][measure] = feature
-            out["windows"][measure] = {
-                **base,
-                "stage": f"windows.{measure}",
-                "code": code["windows"],
-                "features": digest(feature),
-                **windows,
-            }
-        out["windows_quality"] = {
-            **base,
-            "stage": "windows.quality",
-            "code": code["windows"],
-            "quality": quality_key,
-            **windows,
-        }
+            out["windows"][measure] = keys.record(
+                f"windows.{measure}", "windows", features=digest(feature), **windows
+            )
+        out["windows_quality"] = keys.record(
+            "windows.quality", "windows", quality=quality_key, **windows
+        )
         if p.context is not None:
-            out["context"] = {
-                **base,
-                "stage": "context",
-                "code": code["context"],
-                "quality": quality_key,
-                "context": p.context.model_dump(),
-                "clock": [p.time.timezone, p.time.day_start],
-                "screen": screen_key,
-            }
+            out["context"] = keys.record(
+                "context",
+                "context",
+                quality=quality_key,
+                context=p.context.model_dump(),
+                clock=[p.time.timezone, p.time.day_start],
+                screen=screen_key,
+            )
         return out
 
     def _eligibility_dependencies(
         self, identity: dict, deps: dict, name: str, measures
     ) -> dict:
-        return {
-            **self._base(identity),
-            "stage": f"eligibility.{name}",
-            "code": stage_code()["eligibility"],
-            "windows_quality": digest(deps["windows_quality"]),
-            "features": {m: digest(deps["features"][m]) for m in measures},
-            "rules": self.profile.eligibility[name].model_dump(),
-        }
+        return self._keys(identity).record(
+            f"eligibility.{name}",
+            "eligibility",
+            windows_quality=digest(deps["windows_quality"]),
+            features={m: digest(deps["features"][m]) for m in measures},
+            rules=self.profile.eligibility[name].model_dump(),
+        )
 
     # The raw pass ------------------------------------------------------------
 
@@ -748,6 +804,10 @@ class AccEpisodeRunner:
             "device_column_present": rows.device_column_present,
             "n_rows_without_device": rows.n_rows_without_device,
             "n_devices": len(rows.partitions),
+            "n_unknown_sources": rows.n_unknown_sources,
+            "n_unknown_overlaps": rows.n_unknown_overlaps,
+            "n_unknown_duplicates": rows.n_unknown_duplicates,
+            "n_joins_withheld": rows.n_joins_withheld,
         }
 
     def _compute(
@@ -814,6 +874,8 @@ class AccEpisodeRunner:
                 {
                     **device,
                     "device_state": part.device_state,
+                    "device_evidence": part.device_evidence,
+                    "source_files": part.source_files,
                     "block_policy": policy,
                     "unit_run_id": part.unit_run_id,
                     "n_blocks": len(part.blocks),
@@ -874,6 +936,21 @@ class AccEpisodeRunner:
                 features[measure].append(
                     conform(table.assign(**device), "features_epoch")
                 )
+        timing, timing_class = [], []
+        for part, facts in zip(parts, sampling, strict=True):
+            if part.tally is None:
+                continue  # No block was processed, so no interval was judged.
+            device = {**keys, "device_id": part.device_id}
+            timing.append(
+                {
+                    **device,
+                    **part.tally.summary(),
+                    "n_exact_repeats": facts["n_exact_replay_rows"],
+                    "n_conflicts": facts["n_same_ms_conflict"],
+                    "n_time_reversals": facts["n_backward_steps_in_files"],
+                }
+            )
+            timing_class += [{**device, **row} for row in part.tally.classes()]
         held = sum(
             len(part.quality) + sum(len(t) for t in part.features.values())
             for part in parts
@@ -890,6 +967,10 @@ class AccEpisodeRunner:
             "sampling": stack([pd.DataFrame(sampling)] if sampling else [], "sampling"),
             "blocks": stack([pd.DataFrame(blocks)] if blocks else [], "blocks"),
             "quality_epoch": stack(quality, "quality_epoch"),
+            "timing": stack([pd.DataFrame(timing)] if timing else [], "timing"),
+            "timing_class": stack(
+                [pd.DataFrame(timing_class)] if timing_class else [], "timing_class"
+            ),
         }
         feature_tables = {
             m: stack(frames, "features_epoch") for m, frames in features.items()
@@ -953,6 +1034,10 @@ class AccEpisodeRunner:
         Raises:
             ValueError: The reader's ingestion settings contradict the
                 profile's. Nothing is looked up, read or saved.
+            InventoryError: The adapter's manifest cannot be used for the
+                source: it was made for another stream, platform, owner or way
+                of scanning, or a file changed since. Nothing is read, taken
+                from the store or saved.
             MemoryBreachError: The process tree was measured above the limit
                 during the call, however briefly.
         """
@@ -987,7 +1072,7 @@ class AccEpisodeRunner:
         }
         measures = p.requested_measures(measures)
         boundary = self._boundary(keys["episode_id"])
-        supplied = supplied_for(self.supplied_windows, keys["participant_id"])
+        supplied = supplied_for(self.inputs.windows, episode_id=keys["episode_id"])
         files, records = self._input(source_id, lo, hi)
         # Before any saved stage is accepted: the files as they are listed now.
         self.adapter.check_listed(records)
@@ -1069,6 +1154,10 @@ class AccEpisodeRunner:
         quality = load("quality", deps["quality"])
         run_id = (store.record("quality", unit) or {}).get("run_id")
         known = None if quality is None else words_of(quality["sampling"]["device_id"])
+        if quality is not None and not all(
+            belongs_to(table, keys, known) for table in quality.values()
+        ):
+            quality = known = None  # A row of a device that sampling does not have.
         with_epochs = (
             None if quality is None else words_of(quality["quality_epoch"]["device_id"])
         )
@@ -1162,13 +1251,25 @@ class AccEpisodeRunner:
             identity,
             ingest_deps,
             kind,
-            {"source_state": source_state, "boundary": boundary},
+            {
+                "source_state": source_state,
+                "boundary": boundary,
+                "declared_by": self.inputs.evidence_of(keys["episode_id"]),
+            },
             supplied,
             screen_key,
         )
         epochs = quality["quality_epoch"]
         features = {m: stored[m]["features_epoch"] for m in measures}
-        self._check_windows_fit(lo, hi, supplied, measures)
+        missing = source_state in _MISSING_SOURCE or quality["sampling"].empty
+        self._check_windows_fit(
+            lo,
+            hi,
+            supplied,
+            measures,
+            0 if epochs.empty else int(epochs["device_id"].value_counts().max()),
+            1 if missing else len(quality["sampling"]),
+        )
         windows = build_windows(lo, hi, p.time, supplied)
         devices = self._devices(quality["sampling"], epochs, source_state)
         named = {device for device, _ in devices}
@@ -1287,6 +1388,8 @@ class AccEpisodeRunner:
             "integrity": integrity,
             "sampling": quality["sampling"],
             "blocks": quality["blocks"],
+            "timing": quality["timing"],
+            "timing_class": quality["timing_class"],
             "quality_epoch": epochs,
             "features_epoch": stack(list(features.values()), "features_epoch"),
             **quality_windows,
@@ -1300,6 +1403,7 @@ class AccEpisodeRunner:
                 for r, t in eligible_windows.items()
             },
         }
+        tables.update(self._common(keys, reading, devices, tables, measures, windows))
         if want_context:
             tables.update(context)
         for name, table in tables.items():
@@ -1325,18 +1429,116 @@ class AccEpisodeRunner:
             "error": None,
             "eligibility_skipped": skipped,
         }
-        return EpisodeResult(keys, measures, status, tables, run_id, unit, products)
+        links = {
+            "episodes": self.inputs.episode_table([keys["episode_id"]]),
+            "windows": self.inputs.window_table([keys["episode_id"]]),
+        }
+        return EpisodeResult(
+            keys,
+            measures,
+            status,
+            tables,
+            run_id,
+            unit,
+            products,
+            links,
+            copy.deepcopy(self.inputs.report),
+        )
 
-    def _check_windows_fit(self, lo, hi, supplied, measures) -> None:
-        """Window tables grow with the episode's length, not with its rows."""
+    def _common(self, keys, reading, devices, tables, measures, windows) -> dict:
+        """The comparable summaries, from the finished tables of this run only.
+
+        They are derived anew in every run and saved in no stage: they cost no
+        read, and a changed rule or boundary is in them at once.
+        """
+        largest = max(len(tables["features_epoch"]), len(tables["eligibility_epoch"]))
+        n_windows = sum(len(tables[f"quality_{res}"]) for res in windows)
+        self.memory.require(
+            largest * BYTES_PER_COUNTED_ROW + n_windows * BYTES_PER_TABLE_ROW,
+            "comparing windows",
+        )
+        accounts = [{"device_id": NO_DEVICE, **r} for r in reading_accounts(reading)]
+        common = []
+        for device, _ in devices:
+
+            def own(name: str, columns=None, device=device) -> pd.DataFrame:
+                table = tables[name]
+                rows = (table["device_id"] == device).to_numpy()
+                return table.loc[rows, list(columns or table.columns)]
+
+            rows = []
+            for row in own("sampling").to_dict("records"):
+                rows += device_accounts(row)
+            delivered = [f"n_native_rows_{s}" for s in _TIME_STATES]
+            epochs = own("quality_epoch", ("epoch_start_ms", *delivered))
+            bare = epochs["epoch_start_ms"][~epochs[delivered].any(axis=1)]
+            for name, columns, count in (
+                ("features_epoch", _VALUE, value_accounts),
+                ("eligibility_epoch", _RULE, rule_accounts),
+            ):
+                table = own(name, ("epoch_start_ms", *columns))
+                empty = table["epoch_start_ms"].isin(bare).to_numpy()
+                rows += count(table, empty, "epochs", "bins")
+            for res in windows:
+                quality = own(f"quality_{res}")
+                values = own(f"features_{res}", ("window_id", *_VALUE))
+                have = values["value"].notna().to_numpy()
+                # One run of windows per measure, in the order of the windows.
+                computable = have.reshape(len(measures), len(quality)).sum(axis=0)
+                common.append(
+                    common_window_table(
+                        quality, computable, len(measures), list(_WINDOW_KEYS)
+                    )
+                )
+                rows += state_accounts(quality["observation_state"], res)
+                rules = own(f"eligibility_{res}", ("window_id", *_RULE, "measure_id"))
+                bare = quality["window_id"][
+                    quality["observation_state"] == "no_observation"
+                ]
+                for table, count in ((values, value_accounts), (rules, rule_accounts)):
+                    empty = table["window_id"].isin(bare).to_numpy()
+                    rows += count(table, empty, "windows", "windows", res)
+            accounts += [{"device_id": device, **r} for r in rows]
+        return {
+            "common_window": stack(common, "common_window"),
+            "common_accounting": conform(
+                pd.DataFrame(accounts).assign(**keys), "common_accounting"
+            ),
+        }
+
+    def window_need(self, lo, hi, supplied, measures, n_epochs, n_devices) -> int:
+        """Estimated memory of all window and eligibility work of an episode.
+
+        It grows with the episode's length and the supplied windows, for every
+        device, measure and rule, whether a table is computed or loaded.
+        """
         n = 0 if supplied is None else len(supplied)
         for resolution in self.profile.time.resolutions:
             n += (hi - lo) // _WINDOW_STEP_MS.get(resolution, DAY_MS) + 2
-        members = sum(len(r.measures) for r in self.profile.eligibility.values())
-        self.memory.require(
-            n * (1 + len(measures) + members) * BYTES_PER_TABLE_ROW,
-            "building window tables",
+        rows = targets = 0
+        for rules in self.profile.eligibility.values():
+            own = [m for m in rules.measures if m in measures]
+            if rules.kind == "common":
+                own = own if len(own) == len(rules.measures) else []
+                targets += bool(own)
+            else:
+                targets += len(own)
+            rows += len(own)
+        return window_bytes(
+            n,
+            n_epochs,
+            n_devices,
+            n_measures=len(measures),
+            n_rule_rows=rows,
+            n_targets=targets,
         )
+
+    def _check_windows_fit(self, *what) -> None:
+        """Stops before any window exists if all work on them would not fit.
+
+        What is loaded already is in the reading that the guard adds this to.
+        """
+        self.memory.require(self.window_need(*what), "building window tables")
 
     def _eligibility(
         self, keys, name, rules, target, members, devices, arrays, windows, states
@@ -1356,8 +1558,14 @@ class AccEpisodeRunner:
                 codes = epoch_codes(quality, arrays[device], one)
                 code = None if codes is None else codes.get(target)
                 if code is not None:
+                    computable = np.all(
+                        [np.isfinite(arrays[device][m]["value"]) for m in members],
+                        axis=0,
+                    )
                     epoch_parts.append(
-                        eligibility_epoch_table(identity, quality, name, {target: code})
+                        eligibility_epoch_table(
+                            identity, quality, name, rules, target, code, computable
+                        )
                     )
             slots = (
                 quality["epoch_start_ms"].to_numpy()
@@ -1378,32 +1586,25 @@ class AccEpisodeRunner:
                     known = pooled(ok, a, b).astype(np.int64)
                     count = pd.array(known, dtype="Int64")
                     # No whole expected epoch: the ratio is undefined.
-                    coverage = np.where(
-                        expected > 0,
-                        known / np.where(expected > 0, expected, 1),
-                        np.nan,
-                    )
-                is_eligible, reasons = window_rule(coverage, state, rules)
+                    coverage = ratio(known, expected)
+                results, is_eligible, reasons = window_rule(coverage, state, rules)
                 for m in members:
                     value = np.full(n, np.nan)
                     if code is not None:
-                        total = range_sums(
-                            np.where(ok, arrays[device][m]["value"], 0.0), a, b
-                        )
-                        value = np.where(
-                            known > 0, total / np.maximum(known, 1), np.nan
-                        )
+                        value, _ = equal_bin_means(arrays[device][m]["value"], ok, a, b)
                     table = _window_base(win).assign(
                         **identity,
                         profile=name,
                         rule_version=rules.rule_version,
+                        rule_status=rules.rule_status,
                         target=target,
                         measure_id=m,
                         unit=MEASURES[m].unit,
                         expected_epochs=expected,
-                        n_epochs_eligible=count,
+                        n_epochs_passed=count,
                         epoch_coverage=coverage,
                         value=value,
+                        rule_result=results,
                         is_eligible=is_eligible,
                         reason=reasons,
                     )
@@ -1427,6 +1628,8 @@ def run_episode(
     screen=None,
     supplied_windows: pd.DataFrame | None = None,
     source_intervals: pd.DataFrame | None = None,
+    episode_links: pd.DataFrame | None = None,
+    all_episodes: pd.DataFrame | None = None,
     memory: MemoryGuard | None = None,
 ) -> EpisodeResult:
     """Runs the accelerometer workflow for one episode.
@@ -1439,8 +1642,8 @@ def run_episode(
         profile: Accelerometer settings.
         store: An ``AccProductStore`` or the folder for one.
         measures: One measure id, a list, or None for the profile's.
-        screen, supplied_windows, source_intervals, memory: See
-            :class:`AccEpisodeRunner`. The guard is sampled during the call.
+        screen, supplied_windows, source_intervals, episode_links,
+        all_episodes, memory: See :class:`AccEpisodeRunner`. The guard is sampled during the call.
             After a ``MemoryBreachError`` use a new one.
     """
     if not isinstance(store, AccProductStore):
@@ -1452,6 +1655,8 @@ def run_episode(
         screen=screen,
         supplied_windows=supplied_windows,
         source_intervals=source_intervals,
+        episode_links=episode_links,
+        all_episodes=all_episodes,
         memory=memory,
     )
     return runner.run(episode_id, measures)

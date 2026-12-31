@@ -279,7 +279,7 @@ def check_same_stamp(
         ids = {"report": run_id, **ids}
     problems = [
         f"{key} has no run identity: pass the tables returned by preprocess, "
-        "grid_5hz or read_table (pd.DataFrame(...) and merge drop the stamp)"
+        "read_table (pd.DataFrame(...) and merge drop the stamp)"
         for key, value in ids.items()
         if value is None
     ]

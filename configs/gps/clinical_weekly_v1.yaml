@@ -1,0 +1,27 @@
+# Weekly clinical GPS windows. The values are those of the builder before the
+# shared pipeline (commit 555bce2). A change of a value needs another profile.
+gps:
+  settings_version: 1
+  profile: clinical_weekly_v1
+  profile_version: "1.0"
+  workflow: clinical_weekly
+  ingestion:
+    unreadable_files: fail
+  fixes:
+    quality_control: true
+    drop_exact_repeats: false   # repeats are counted, then left out by time
+    max_accuracy_m: null        # no limit
+  support:
+    max_gap_ms: 60000
+    max_speed_kmh: 1000.0
+  places:
+    compatibility_multiplier: 1.0
+  trips:
+    min_endpoint_dwell_ms: 600000
+    acceleration_noise: 1.0
+    # The calendar of the allocation only. Windows are UTC dates.
+    allocation_timezone: America/New_York
+  reference:
+    scope: retrospective_union_of_configured_raw_sources
+    compatibility_multiplier: 1.0
+    min_daily_supported_ms: 21600000

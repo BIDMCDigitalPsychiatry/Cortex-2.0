@@ -1,7 +1,7 @@
 """Signal processing of one device's rows, block by block.
 
 Each block goes through the existing functions in their supported order:
-``preprocess`` -> ``grid_5hz`` -> ``quality_tables`` -> ``acc_missingness`` ->
+``preprocess`` -> ``quality_tables`` -> ``acc_missingness`` ->
 ``intensity_feature_names`` -> ``acc_intensity_features``. Nothing in the
 signal path is redefined here. The historical replay runs on the same block.
 
@@ -10,15 +10,15 @@ A block is never a file or a read chunk. The block policy decides it:
 * ``episode``: one call over the episode window. Exact; no internal edges.
 * ``utc_day``: one call per UTC day inside the episode, each with an explicit
   window. Missingness is formed once over all epochs in order, so a block
-  edge is never read as an interruption. Pairs, interpolation and filter
-  state do not cross a UTC day edge (``docs/accelerometer/study_pipeline.md``).
+  edge is never read as an interruption. Pairs do not cross a UTC
+  day edge (``docs/accelerometer/study_pipeline.md``).
 * ``historical_utc_day``: the study's policy, for reproducibility. Per UTC
   day: exact replays dropped, rows stably sorted, sub-day blocks of whole
   hours above the row limit, a window inferred from each block, units unknown,
   blocks with fewer than two distinct timestamps skipped, and missingness
   formed per block.
 
-Raw rows and native or grid arrays exist only inside :func:`process_block`.
+Raw rows and native arrays exist only inside :func:`process_block`.
 """
 
 from __future__ import annotations
@@ -35,13 +35,12 @@ from cortex2_engine.accelerometer.features import (
     intensity_feature_names,
 )
 from cortex2_engine.accelerometer.pipeline import (
-    SLOT_MS,
     AccPreprocessResult,
-    grid_5hz,
     preprocess,
 )
 from cortex2_engine.accelerometer.quality import acc_missingness, quality_tables
 from cortex2_engine.accelerometer.sampling import INVALID_REASONS
+from cortex2_engine.accelerometer.study.common import tally_block
 from cortex2_engine.accelerometer.study.ingest import (
     DevicePartition,
     block_frame,
@@ -63,6 +62,8 @@ from cortex2_engine.accelerometer.study.profile import (
 from cortex2_engine.accelerometer.study.replay import original_jerk_replay
 from cortex2_engine.accelerometer.tables import config_hash
 from cortex2_engine.canonical.episodes import DAY_MS
+from cortex2_engine.io.source_files import reconcile
+from cortex2_engine.windows.intervals import IntervalTally, bins_touched
 
 __all__ = [
     "BlockOutput",
@@ -76,14 +77,11 @@ __all__ = [
 ]
 
 HOUR_MS = 3_600_000
-_NATIVE_ANCHOR = "vector_magnitude_native_5hz"
 _TIME_STATE_MS = (
     "ms_multi_source",
     "ms_run_binned",
     "ms_run_uncertain",
     "ms_run_rate_unknown",
-    "ms_gap_carried",
-    "ms_gap_carried_uncertain",
     "ms_gap_rate_unknown",
 )
 
@@ -113,30 +111,21 @@ def other_rate_epochs(
     """Epochs touched by a segment whose nominal rate is not 5 Hz.
 
     The study's rule: a segment without a known rate counts as another rate.
-    The span runs from the earlier of the segment start and its first grid
-    slot to the later of the segment end and its last grid slot.
+    A segment touches the epochs from its first to its last reading, and no
+    epoch beyond them.
     """
     rate = segments["nominal_hz"].to_numpy(dtype=np.float64)
     other = ~(rate == 5)
     if not other.any():
         return np.zeros(n_epochs, dtype=bool)
     seg = segments[other]
-    start = seg["start_ms"].to_numpy(dtype=np.int64)
-    end = seg["end_ms"].to_numpy(dtype=np.int64)
-    rows = seg["n_grid_rows"].to_numpy(dtype=np.int64)
-    grid_start = seg["grid_start_ms"].to_numpy(dtype=np.float64, na_value=np.nan)
-    has = rows > 0
-    first_slot = np.where(has, grid_start, start).astype(np.int64)
-    last_slot = np.where(has, first_slot + SLOT_MS * (rows - 1), end)
-    left = np.minimum(start, first_slot) // EPOCH_MS - first_epoch
-    right = 1 + np.maximum(end, last_slot) // EPOCH_MS - first_epoch
-    lo = np.clip(left, 0, n_epochs)
-    hi = np.clip(right, 0, n_epochs)
-    keep = hi > lo
-    change = np.zeros(n_epochs + 1, dtype=np.int64)
-    np.add.at(change, lo[keep], 1)
-    np.add.at(change, hi[keep], -1)
-    return np.cumsum(change[:-1]) > 0
+    return bins_touched(
+        seg["start_ms"].to_numpy(dtype=np.int64),
+        seg["end_ms"].to_numpy(dtype=np.int64),
+        first_epoch,
+        n_epochs,
+        EPOCH_MS,
+    )
 
 
 @dataclass
@@ -163,7 +152,6 @@ def _feature_frame(measure: str, label: str, table: pd.DataFrame) -> pd.DataFram
             "availability": table["availability"].astype(object).to_numpy(),
             "reason": table["reason"].astype(object).to_numpy(),
             "n_used": table["n_used"].to_numpy(),
-            "n_gap_filled": table["n_gap_filled"].array,
             "pair_ms": table["pair_ms"].array,
             "n_short_pairs": pd.array([pd.NA] * len(table), dtype="Int32"),
         }
@@ -182,7 +170,6 @@ def _replay_frame(replay: pd.DataFrame) -> pd.DataFrame:
             "availability": np.where(none, "unavailable", "available"),
             "reason": np.where(none, "no_delivered_pairs", None),
             "n_used": replay["n_pairs"].to_numpy(),
-            "n_gap_filled": pd.array([pd.NA] * len(replay), dtype="Int32"),
             "pair_ms": pd.array(replay["pair_ms"].to_numpy(), dtype="Int64"),
             "n_short_pairs": pd.array(
                 replay["n_short_pairs"].to_numpy(), dtype="Int32"
@@ -199,6 +186,7 @@ def process_block(
     signal: SignalSettings,
     measures: tuple[str, ...],
     on_pre: Callable[[AccPreprocessResult], Any] | None = None,
+    tally: IntervalTally | None = None,
 ) -> BlockOutput:
     """Runs the existing signal functions on one block.
 
@@ -211,6 +199,7 @@ def process_block(
         measures: Measure ids to compute; may be empty.
         on_pre: Called with the preprocess result while it exists, for
             context that needs native pairs. Its return value is kept.
+        tally: Takes in the times between the block's eligible readings.
 
     Returns:
         The block's quality epochs (package columns plus ``window_ms`` and
@@ -222,24 +211,15 @@ def process_block(
         window=window,
         device_metadata=signal.device_metadata,
     )
-    grid = grid_5hz(pre.native, pre.segments)
-    q = quality_tables(pre, grid, epoch_ms=EPOCH_MS, gap_carry=signal.gap_carry)
+    q = quality_tables(pre, epoch_ms=EPOCH_MS)
     labels = intensity_feature_names(pre)
     report = pre.report
     ws, we = int(report["window_start_ms"]), int(report["window_end_ms"])
     features: dict[str, pd.DataFrame] = {}
     package = [m for m in measures if m != ORIGINAL_JERK]
     if package:
-        # A selection of grid measures alone has no native row counts, and the
-        # package then labels some unavailable epochs ``no_rows`` where the
-        # full call says ``no_grid_rows``. One native selector is always in
-        # the call, so a measure's rows never depend on what else was asked.
         result = acc_intensity_features(
-            pre,
-            grid,
-            q.report,
-            features=[labels[m] for m in dict.fromkeys([*package, _NATIVE_ANCHOR])],
-            include_gap_filled=signal.include_gap_filled,
+            pre, q.report, features=[labels[m] for m in package]
         )
         names = result.epochs["feature"].astype(object).to_numpy()
         for measure in package:
@@ -304,6 +284,8 @@ def process_block(
             e["event_type"] == "clock_backstep" for e in report["events"]
         ),
     }
+    if tally is not None:
+        tally_block(tally, pre)
     extra = on_pre(pre) if on_pre is not None else None
     return BlockOutput(index, "processed", len(frame), facts, quality, features, extra)
 
@@ -320,6 +302,9 @@ class PartitionOutput:
     counts: dict[str, int]
     unit_run_id: str
     extra: Any = None
+    device_evidence: str = "none"
+    source_files: str = ""
+    tally: IntervalTally | None = None
 
 
 def _duplicate_counts(rows: np.ndarray) -> tuple[int, int]:
@@ -381,6 +366,7 @@ def process_partition(
     empty = np.empty((0, 7), dtype=np.float64)
     keys = part.keys() if part is not None else []
     extra = None
+    tally = IntervalTally(ws, we)
 
     def run(frame: pd.DataFrame, window, hook=None) -> None:
         blocks.append(
@@ -391,6 +377,7 @@ def process_partition(
                 signal=signal,
                 measures=measures,
                 on_pre=hook,
+                tally=tally,
             )
         )
 
@@ -458,12 +445,22 @@ def process_partition(
     done = [b for b in blocks if b.state == "processed"]
     n_delivered = part.n_rows if part is not None else 0
     n_processed = sum(b.facts["n_input"] for b in done)
-    if n_delivered != (
-        n_processed
-        + counts["n_rows_exact_replay_dropped"]
-        + counts["n_rows_isolated_skipped"]
-    ):
-        raise RuntimeError("Delivered and processed rows do not add up.")
+    reconcile(
+        n_delivered,
+        [
+            n_processed,
+            counts["n_rows_exact_replay_dropped"],
+            counts["n_rows_isolated_skipped"],
+        ],
+        "Delivered and processed rows do not add up.",
+    )
+    if done:
+        # The same pairs, once by epoch and once by length, hold the same time.
+        reconcile(
+            tally.summary()["supported_ms"],
+            [b.quality["supported_pair_ms"].sum() for b in done],
+            "Supported time differs between the epochs and the intervals.",
+        )
     # Joining holds every block's tables twice for a moment.
     held = sum(len(b.quality) + sum(len(t) for t in b.features.values()) for b in done)
     memory.require(held * BYTES_PER_TABLE_ROW, "joining blocks")
@@ -506,4 +503,7 @@ def process_partition(
         counts=counts,
         unit_run_id=unit_run_id,
         extra=extra,
+        device_evidence=part.evidence if part is not None else "none",
+        source_files="+".join(map(str, sorted(part.files))) if part is not None else "",
+        tally=tally if done else None,
     )

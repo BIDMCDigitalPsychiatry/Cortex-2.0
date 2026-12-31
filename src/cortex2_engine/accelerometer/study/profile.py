@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cortex2_engine.accelerometer.sampling import AccPreprocessConfig
 from cortex2_engine.accelerometer.study.measures import (
@@ -26,6 +26,7 @@ from cortex2_engine.accelerometer.study.measures import (
     resolve_measures,
 )
 from cortex2_engine.config import StudyConfig, load_study_config
+from cortex2_engine.windows.study_dates import date_mode
 
 RESOLUTIONS = (
     "minute",
@@ -40,8 +41,30 @@ BLOCK_POLICIES = ("episode", "utc_day", "historical_utc_day")
 EPOCH_MS = 10_000
 
 
+#: Settings of profile version 1 that only made sense with reconstructed samples.
+RETIRED_SETTINGS = (
+    "include_gap_filled",
+    "gap_carry",
+    "min_slot_coverage",
+    "slot_coverage_scope",
+)
+MAD = "mad_native_5hz"
+
+
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _not_retired(cls, data):
+        found = [k for k in RETIRED_SETTINGS if isinstance(data, dict) and k in data]
+        if found:
+            raise ValueError(
+                f"{found} are retired: no accelerometer sample is reconstructed any "
+                "more, so there is nothing to include or carry. Occupancy rules are "
+                "min_occupied_slots. See configs/accelerometer/four_measure_v2.yaml."
+            )
+        return data
 
 
 class IngestionSettings(_Strict):
@@ -50,9 +73,10 @@ class IngestionSettings(_Strict):
     Attributes:
         device_column, unit_column, sampling_hz_column: Optional source
             columns carrying verified metadata. A missing column is recorded
-            as unknown, never guessed.
+            as unknown, never guessed. A device id is read as exact text.
         use_declared_columns: False ignores those columns and passes
-            ``unit = "unknown"``, as the historical study did.
+            ``unit = "unknown"``, as the historical study did. Every file is
+            then a source of its own.
         unreadable_files: ``skip_and_report`` counts an unreadable file and
             goes on; ``fail`` stops the episode.
         chunk_rows: Rows per read chunk.
@@ -74,8 +98,6 @@ class SignalSettings(_Strict):
         exclude_ambiguous_zero: ``AccPreprocessConfig`` fields, same defaults.
         device_metadata: Optional verified run-level description
             (``sampling.DEVICE_METADATA_KEYS``).
-        include_gap_filled: Passed to ``acc_intensity_features``.
-        gap_carry: Passed to ``quality_tables``.
         block_policy: ``episode`` runs one call over the episode window.
             ``utc_day`` runs one call per UTC day inside the episode.
             ``historical_utc_day`` repeats the study: per UTC day, exact
@@ -91,8 +113,6 @@ class SignalSettings(_Strict):
     exclude_batch: bool = True
     exclude_ambiguous_zero: bool = True
     device_metadata: dict[str, Any] | None = None
-    include_gap_filled: bool = False
-    gap_carry: Literal["none", "midpoint"] = "none"
     block_policy: Literal["episode", "utc_day", "historical_utc_day"] = "episode"
     historical_max_block_rows: int = Field(520_000, gt=0)
 
@@ -113,8 +133,13 @@ class TimeSettings(_Strict):
         timezone: IANA zone; the study zone when omitted.
         day_start: Local wall time at which a study day starts.
         study_dates: ``local_days`` reads the study window dates as local
-            study days; ``utc`` reads them as UTC dates.
-        end_date_inclusive: Whether the end date belongs to the episode.
+            study days; ``utc`` (or ``utc_dates``) reads them as UTC dates and
+            also takes instants with an offset.
+        end_date_inclusive: Whether an end date belongs to the episode. An
+            end instant is used as it is.
+        naive_timestamps: ``reject`` refuses a time without an offset in a
+            study table. ``utc`` reads it as UTC, for historical files, and
+            counts it.
         resolutions: Window tables to build.
     """
 
@@ -122,7 +147,13 @@ class TimeSettings(_Strict):
     day_start: str = "04:00"
     study_dates: Literal["local_days", "utc"] = "local_days"
     end_date_inclusive: bool = True
+    naive_timestamps: Literal["reject", "utc"] = "reject"
     resolutions: list[str] = Field(default_factory=lambda: ["hour", "day", "study"])
+
+    @field_validator("study_dates", mode="before")
+    @classmethod
+    def _alias(cls, value):
+        return date_mode(value) if isinstance(value, str) else value
 
     @model_validator(mode="after")
     def _known(self):
@@ -150,23 +181,24 @@ class EligibilityProfile(_Strict):
         require_full_epoch: The whole epoch lies in the processed window.
         require_binned_rate: The whole epoch lies in a run with a binned rate.
         exclude_other_rate: No segment of another nominal rate touches it.
-        min_slot_coverage: Supported grid slots / expected slots.
-        slot_coverage_scope: ``all`` applies it to every measure,
-            ``grid_measures`` only to measures computed on the grid.
-        min_n_used: Measure id -> least inputs (rows, slots or pairs).
+        rule_status: ``study_rule``: a decision of the study, applied as
+            eligibility. ``candidate``: a rule under evaluation; it reports
+            pass or fail and never eligibility. Neither is a validation.
+        min_occupied_slots: Measure id -> least occupied 200 ms bins.
+        min_n_used: Measure id -> least inputs (rows or pairs).
         min_pair_ms: Measure id -> least summed pair time.
-        min_window_epoch_coverage: Eligible epochs / expected epochs a window
+        min_window_epoch_coverage: Passing epochs / expected epochs a window
             needs. None gives no window rule.
     """
 
     kind: Literal["common", "per_feature"]
     measures: list[str]
     rule_version: str = "1"
+    rule_status: Literal["study_rule", "candidate"] = "study_rule"
     require_full_epoch: bool = True
     require_binned_rate: bool = True
     exclude_other_rate: bool = True
-    min_slot_coverage: float | None = None
-    slot_coverage_scope: Literal["all", "grid_measures"] = "grid_measures"
+    min_occupied_slots: dict[str, int] = Field(default_factory=dict)
     min_n_used: dict[str, int] = Field(default_factory=dict)
     min_pair_ms: dict[str, int] = Field(default_factory=dict)
     min_window_epoch_coverage: float | None = None
@@ -174,9 +206,18 @@ class EligibilityProfile(_Strict):
     @model_validator(mode="after")
     def _known(self):
         self.measures = list(resolve_measures(self.measures))
-        for name in (*self.min_n_used, *self.min_pair_ms):
+        for name in (
+            *self.min_occupied_slots,
+            *self.min_n_used,
+            *self.min_pair_ms,
+        ):
             if name not in self.measures:
                 raise ValueError(f"A threshold names {name!r}, not in measures.")
+        if MAD in self.measures and self.rule_status != "candidate":
+            raise ValueError(
+                f"A rule set with {MAD} must have rule_status: candidate. Its "
+                "occupancy and count thresholds are not validated."
+            )
         return self
 
 
@@ -212,26 +253,40 @@ class ComputationSettings(_Strict):
 
 
 def _default_eligibility() -> dict[str, EligibilityProfile]:
-    native = {"vector_magnitude_native_5hz": 45, "enmo_native_5hz": 45}
-    rules = {
-        "min_slot_coverage": 0.9,
-        "min_n_used": {"original_jerk": 45, **native},
+    three = [m for m in REPORTING_MEASURES if m != MAD]
+    counts = dict.fromkeys(three, 45)
+    candidate = {
+        "rule_status": "candidate",
+        "min_occupied_slots": {MAD: 45},
     }
     return {
-        "per_feature_v1": EligibilityProfile(
-            kind="per_feature", measures=list(REPORTING_MEASURES), **rules
+        "per_feature_v2": EligibilityProfile(
+            kind="per_feature", rule_version="2", measures=three, min_n_used=counts
         ),
-        "four_measure_common_v1": EligibilityProfile(
-            kind="common", measures=list(REPORTING_MEASURES), **rules
+        "three_measure_common_v1": EligibilityProfile(
+            kind="common", measures=three, min_n_used=counts
+        ),
+        "mad_candidate_v1": EligibilityProfile(
+            kind="per_feature", measures=[MAD], min_n_used={MAD: 45}, **candidate
+        ),
+        "four_measure_common_candidate_v2": EligibilityProfile(
+            kind="common",
+            rule_version="2",
+            measures=list(REPORTING_MEASURES),
+            min_n_used={**counts, MAD: 45},
+            **candidate,
         ),
     }
+
+
+_RELEASED = ("four_measure", "digital_clinic_historical")
 
 
 class AccStudyProfile(_Strict):
     """All settings of one accelerometer study run."""
 
     profile: str = "four_measure"
-    profile_version: str = "1"
+    profile_version: str = "2"
     measures: list[str] | None = None
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
     signal: SignalSettings = Field(default_factory=SignalSettings)
@@ -246,6 +301,19 @@ class AccStudyProfile(_Strict):
     def _check(self):
         if self.measures is not None:
             self.measures = list(resolve_measures(self.measures))
+        if self.profile in _RELEASED and self.profile_version == "1":
+            raise ValueError(
+                f"Profile {self.profile!r} version 1 is retired: it used "
+                "reconstructed samples. Use version 2 in configs/accelerometer/."
+            )
+        for name, rules in self.eligibility.items():
+            if "four_measure" in name and set(rules.measures) != set(
+                REPORTING_MEASURES
+            ):
+                raise ValueError(
+                    f"Rule set {name!r} does not hold the four reporting measures, "
+                    "so it must not be named four_measure."
+                )
         return self
 
     def requested_measures(self, request=None) -> tuple[str, ...]:
@@ -292,8 +360,9 @@ class AccStudy(BaseModel):
             ``accelerometer_sources``, else its one accelerometer stream.
         study: The shared study configuration, as ``load_study_config`` reads it.
         profile: The accelerometer settings, with the study zone filled in.
-        analysis_windows, source_intervals: Optional sensor-neutral tables
-            named at the top level of the study file.
+        analysis_windows, source_intervals, episode_links: Optional
+            sensor-neutral tables, CSV or Parquet, named at the top level of
+            the study file (``docs/accelerometer/study_inputs.md``).
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -302,6 +371,7 @@ class AccStudy(BaseModel):
     sources: list[SourceRoot] = Field(default_factory=list)
     analysis_windows: Path | None = None
     source_intervals: Path | None = None
+    episode_links: Path | None = None
 
 
 def load_accelerometer_study(path: str | Path) -> AccStudy:
@@ -316,8 +386,9 @@ def load_accelerometer_study(path: str | Path) -> AccStudy:
     if profile.time.timezone is None:
         profile.time.timezone = study.timezone
     extra = {}
-    for name in ("analysis_windows", "source_intervals"):
-        value = raw.get(name)
+    for name in ("analysis_windows", "source_intervals", "episode_links"):
+        # A shared configuration that knows the field has resolved it already.
+        value = getattr(study, name, None) or raw.get(name)
         if value is not None:
             value = Path(value)
             extra[name] = (

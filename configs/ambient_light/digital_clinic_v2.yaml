@@ -1,0 +1,49 @@
+# Digital Clinic profile for ambient light, version 2: observed readings only.
+#
+# Clock, windows, bout gap and the day, week and window rules are those of version
+# 1. Version 1 called an hour usable from 300 credited seconds. A reading stands
+# for no time, so that rule is gone and no number replaces it: how many valid
+# readings an hour needs is NOT DECIDED. Until the study decides, hours and
+# everything built from them are reported as unassessed.
+#
+# docs/ambient_light/configuration.md explains each setting and
+# docs/ambient_light/migration.md the change from version 1.
+
+ambient_light:
+  settings_version: 2
+  profile: digital_clinic_v2
+  profile_version: "2"
+
+  observation_time:
+    bout_gap_s: 10
+    interval_edges_s: [0, 0.5, 0.9, 1.1, 1.5, 2, 3, 5, 7, 10, 15, 20, 30, 60,
+      120, 300, 600, 1800, 3600, 7200, 14400, 28800, 86400]
+    duration_edges_s: [0, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600,
+      7200, 14400]
+
+  measurement:
+    # A candidate limit of the source, not a confirmed one. Readings at this
+    # value are counted and kept.
+    candidate_boundary_lux: [150000]
+
+  time:
+    timezone: America/New_York
+    day_start: "04:00"
+    study_dates: local_days
+    resolutions: [hour, time_of_day, day, week, episode]
+    time_of_day:
+      daytime: {start: "06:00", end: "18:00"}
+    week_start: first_observation
+
+  eligibility:
+    rule_version: "2"
+    rule_status: study_rule
+    min_hour_readings: null # not decided
+    min_usable_hours: {daytime: 4}
+    min_week_eligible_days: 4
+    min_window_eligible_days: 4
+
+  context:
+    streams: [screen]
+    max_screen_on_s: 7200
+    max_screen_off_s: 43200

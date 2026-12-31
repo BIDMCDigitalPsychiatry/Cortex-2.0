@@ -4,7 +4,7 @@ Annotates each delivered row with its order, its same-millisecond group, its
 source (one device, several devices, a batch-stamped delivery), its sampling
 rate, its unit and its validity. :func:`annotate` returns one record per
 distinct in-window millisecond (:class:`Annotation`); ``pipeline.py`` builds
-the native table and the 5 Hz grid from it. Rate runs and the multi-source
+the native table from it. Rate runs and the multi-source
 timing test are in ``timing.py``.
 
 The rules, with their reasons, are in ``docs/accelerometer/preprocessing.md``;
@@ -233,15 +233,15 @@ class AccPreprocessConfig:
     """Decision-level settings of the accelerometer preprocessing.
 
     Every other threshold is a module constant, recorded through
-    :data:`SAMPLING_CONSTANTS` (and the grid constants of ``pipeline.py``).
+    :data:`SAMPLING_CONSTANTS`.
 
     Attributes:
         max_gap_ms: A gap longer than this splits recording and signal
             segments; a gap of exactly this is bridged (D3).
             [PROVISIONAL - NEEDS VALIDATION]
-        support_period_factor: A grid slot is observation-supported when its
-            bracketing native interval is at most this many nominal periods
-            (D2, B6; used by ``pipeline.bridges_missing``).
+        support_period_factor: An interval longer than this many nominal
+            periods hides a missing sample (D2, B6; used by
+            ``pipeline.bridges_missing``). It labels intervals only.
             [PROVISIONAL - NEEDS VALIDATION]
         range_fallback_g: Sensor range used when ``device_metadata`` has no
             ``declared_range_g`` (D8). [PROVISIONAL - NEEDS VALIDATION]

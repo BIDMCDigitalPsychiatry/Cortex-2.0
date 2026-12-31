@@ -1,10 +1,10 @@
 name: acc_quality_record
-version: '1.2'
+version: '2.0'
 description: >-
   Record-level accelerometer data quality, with one row per device record. Rows
   can be concatenated across records and cohorts. Settings (window, epoch_ms,
   tz_name, day_boundary_local, daily_status, expected_rate_hz with its
-  provenance and reference, gap_carry, max_gap_ms and max_gap_ms_is_default)
+  provenance and reference, max_gap_ms and max_gap_ms_is_default)
   and the same-ms conflict counts (n_native_same_ms_conflict,
   same_ms_conflict_share) are in the footer. Record totals are not stored: each
   is the column sum of acc_quality_epoch (derived). n_utc_days counts the UTC
@@ -16,8 +16,7 @@ description: >-
   value, so at most one day long, or, when daily aggregation is deferred, the
   longest stretch over the whole window, unclipped: its meaning depends on the
   footer's daily_status, and records of different daily_status are not compared
-  or pooled on it. n_grid_rows_outside_window counts grid rows outside W (slot
-  rounding at an inferred window's ends), excluded from all grid counts.
+  or pooled on it.
   Calibration (cal_*) is a record-level diagnostic of measured gravity, not a
   behavioural label: a full block is a UNIT_BLOCK_MS block of feature-eligible
   native rows of one signal segment containing at least
@@ -58,7 +57,6 @@ required:
   has_metadata_source: bool
   n_segment_gaps: int64
   longest_no_valid_ms: int64
-  n_grid_rows_outside_window: int64
   cal_n_full_blocks: int64
   cal_n_still_blocks: int64
   cal_vm_error_median_mg: float64
@@ -97,7 +95,6 @@ constraints:
   n_utc_days: {min: 0}
   n_segment_gaps: {min: 0}
   longest_no_valid_ms: {min: 0}
-  n_grid_rows_outside_window: {min: 0}
   cal_n_full_blocks: {min: 0}
   cal_n_still_blocks: {min: 0}
   cal_vm_error_iqr_mg: {min: 0}

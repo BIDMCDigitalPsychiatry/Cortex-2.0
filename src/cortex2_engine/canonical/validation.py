@@ -47,9 +47,12 @@ def _check_required_nulls(
     schema: dict,
     report: ValidationReport,
 ):
+    # A column that a schema lists as nullable must exist and may hold nulls.
+    nullable = schema.get("nullable") or ()
+
     for col in schema.get("required", {}):
 
-        if col not in df.columns:
+        if col not in df.columns or col in nullable:
             continue
 
         n = int(

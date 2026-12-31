@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from cortex2_engine.accelerometer.features import FEATURES
+from cortex2_engine.accelerometer.features import FEATURES, refuse_retired
 
 ORIGINAL_JERK = "original_jerk"
 
@@ -28,7 +28,7 @@ REPORTING_MEASURES = (
     ORIGINAL_JERK,
     "vector_magnitude_native_5hz",
     "enmo_native_5hz",
-    "mad_uniform_5hz",
+    "mad_native_5hz",
 )
 
 _DISPLAY = {
@@ -36,14 +36,9 @@ _DISPLAY = {
     "jerk_lamp_native_5hz": "Processed LAMP Jerk",
     "jerk_native_5hz": "Weighted Jerk",
     "vector_magnitude_native_5hz": "Vector Magnitude",
-    "mad_uniform_5hz": "MAD",
-    "enmo_uniform_5hz": "Uniform ENMO",
-    "hpfvm_uniform_5hz": "HPFVM",
-    "sma_dynamic_uniform_5hz": "Dynamic SMA",
     "jerk_all_pairs_native_5hz": "All-pair Jerk",
-    "mad_native_5hz": "Native MAD",
+    "mad_native_5hz": "MAD",
     "enmo_native_5hz": "ENMO",
-    "sma_demeaned_uniform_5hz": "Demeaned SMA",
 }
 
 
@@ -57,7 +52,7 @@ class Measure:
         unit: Unit of the epoch value.
         source: ``replay`` (``study/replay.py``) or ``package``
             (``acc_intensity_features``).
-        input: ``raw`` (delivered rows), ``native`` or ``grid``.
+        input: ``raw`` (delivered rows) or ``native``.
         role: The package role, or ``reporting_replay`` for the replay.
     """
 
@@ -90,8 +85,9 @@ def _registry() -> dict[str, Measure]:
 #: measure id -> :class:`Measure`: the four reporting measures, then package order.
 MEASURES = MappingProxyType(_registry())
 
-#: Study extractor column -> measure id: the twelve fields of the historical
-#: all-field mask (``private`` study script ``summarize.KEYS``, in its order).
+#: Study extractor column -> measure id, for the fields that rest on observed
+#: readings. The study's other five fields (``mad``, ``hpfvm``, ``sma``,
+#: ``enmo_grid``, ``demeaned``) needed reconstructed samples and are retired.
 HISTORICAL_FIELDS = MappingProxyType(
     {
         "original": ORIGINAL_JERK,
@@ -99,13 +95,8 @@ HISTORICAL_FIELDS = MappingProxyType(
         "jerk": "jerk_native_5hz",
         "vm": "vector_magnitude_native_5hz",
         "enmo": "enmo_native_5hz",
-        "mad": "mad_uniform_5hz",
-        "hpfvm": "hpfvm_uniform_5hz",
-        "sma": "sma_dynamic_uniform_5hz",
         "all_pairs": "jerk_all_pairs_native_5hz",
-        "enmo_grid": "enmo_uniform_5hz",
         "mad_native": "mad_native_5hz",
-        "demeaned": "sma_demeaned_uniform_5hz",
     }
 )
 
@@ -120,13 +111,14 @@ def resolve_measures(request: str | Sequence[str] | None) -> tuple[str, ...]:
             measures.
 
     Raises:
-        ValueError: An empty request or an unknown id.
+        ValueError: An empty request, or an unknown or retired id.
     """
     if request is None:
         return REPORTING_MEASURES
     names = [request] if isinstance(request, str) else list(request)
     if not names or not all(isinstance(n, str) for n in names):
         raise ValueError("measures must hold one or more measure ids")
+    refuse_retired(names)
     unknown = sorted(set(names) - set(MEASURES))
     if unknown:
         raise ValueError(f"Unknown measures {unknown}. Choose from {list(MEASURES)}")

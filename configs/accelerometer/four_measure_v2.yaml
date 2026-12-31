@@ -1,4 +1,7 @@
-# Unified 5 Hz accelerometer workflow: the four reporting measures.
+# Accelerometer workflow: the four reporting measures, on observed readings only.
+#
+# Version 2 replaces version 1, whose MAD and coverage rule used interpolated
+# samples. Version 1 is refused; see docs/accelerometer/migration.md.
 #
 # Use from a study file:   accelerometer: <path to this file>
 # Every threshold below is a study decision. Sources and status are in
@@ -6,16 +9,16 @@
 
 accelerometer:
   profile: four_measure
-  profile_version: "1"
+  profile_version: "2"
 
   measures:
     - original_jerk                  # Original Jerk, g/s (historical replay)
     - vector_magnitude_native_5hz    # Vector Magnitude, g
     - enmo_native_5hz                # ENMO, mg
-    - mad_uniform_5hz                # MAD, mg
+    - mad_native_5hz                 # MAD, mg (every eligible reading)
 
   ingestion:
-    device_column: device_id         # absent column -> device "unknown"
+    device_column: device_id         # exact text; every file without an id is a separate source
     unit_column: unit                # absent column -> unit "unknown"
     sampling_hz_column: sampling_hz
     use_declared_columns: true
@@ -29,8 +32,6 @@ accelerometer:
     range_fallback_g: 16.0           # package default
     exclude_batch: true
     exclude_ambiguous_zero: true
-    include_gap_filled: false
-    gap_carry: none
 
   time:
     day_start: "04:00"               # local study day boundary
@@ -39,34 +40,58 @@ accelerometer:
     resolutions: [hour, day, study]
 
   eligibility:
-    # One mask per measure.
-    per_feature_v1:
+    # rule_status: study_rule  -> decides is_eligible
+    #              candidate   -> reports passed or failed only; not validated
+    # The study's rules, one mask per measure.
+    per_feature_v2:
       kind: per_feature
-      rule_version: "1"
-      measures: [original_jerk, vector_magnitude_native_5hz, enmo_native_5hz, mad_uniform_5hz]
+      rule_version: "2"
+      rule_status: study_rule
+      measures: &three [original_jerk, vector_magnitude_native_5hz, enmo_native_5hz]
       require_full_epoch: true
       require_binned_rate: true
       exclude_other_rate: true
-      min_slot_coverage: 0.9         # grid measures only (MAD)
-      slot_coverage_scope: grid_measures
-      min_n_used:                    # 45 of 50 expected inputs per 10 s
+      min_n_used: &counts            # 45 of 50 expected inputs per 10 s
         original_jerk: 45
         vector_magnitude_native_5hz: 45
         enmo_native_5hz: 45
-    # One mask: all four measures eligible in the same epoch.
-    four_measure_common_v1:
+    # The three rules above in the same epoch. MAD is not part of it.
+    three_measure_common_v1:
       kind: common
       rule_version: "1"
-      measures: [original_jerk, vector_magnitude_native_5hz, enmo_native_5hz, mad_uniform_5hz]
+      rule_status: study_rule
+      measures: *three
       require_full_epoch: true
       require_binned_rate: true
       exclude_other_rate: true
-      min_slot_coverage: 0.9
-      slot_coverage_scope: grid_measures
+      min_n_used: *counts
+    # Candidate rule for native MAD: 45 readings in 45 of the 50 200 ms bins.
+    # Not validated and not a default clinical inclusion rule.
+    mad_candidate_v1:
+      kind: per_feature
+      rule_version: "1"
+      rule_status: candidate
+      measures: [mad_native_5hz]
+      require_full_epoch: true
+      require_binned_rate: true
+      exclude_other_rate: true
+      min_occupied_slots: {mad_native_5hz: 45}
+      min_n_used: {mad_native_5hz: 45}
+    # All four measures in the same epoch, with the candidate MAD rule.
+    four_measure_common_candidate_v2:
+      kind: common
+      rule_version: "2"
+      rule_status: candidate
+      measures: [original_jerk, vector_magnitude_native_5hz, enmo_native_5hz, mad_native_5hz]
+      require_full_epoch: true
+      require_binned_rate: true
+      exclude_other_rate: true
+      min_occupied_slots: {mad_native_5hz: 45}
       min_n_used:
         original_jerk: 45
         vector_magnitude_native_5hz: 45
         enmo_native_5hz: 45
+        mad_native_5hz: 45
 
   # Optional context. It never changes a measure. Remove the key to skip it.
   context:

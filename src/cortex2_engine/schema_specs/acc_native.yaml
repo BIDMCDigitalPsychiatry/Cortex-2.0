@@ -61,8 +61,7 @@ constraints:
   merge_spread_g: {min: 0}
   segment_id: {min: -1}
 # Provenance fields and diagnostics that are constant or follow
-# exactly from the stored columns. They are defined here, not stored. The
-# grid's provenance categories are in acc_grid_5hz.
+# exactly from the stored columns. They are defined here, not stored.
 derived:
   is_recorded: "True (constant): every row is a delivered millisecond"
   is_observed: >-
@@ -73,7 +72,6 @@ derived:
     is unresolved exactly when n_merged >= 2
   is_resampled: "False (constant)"
   is_gap_filled: "False (constant)"
-  is_observation_supported: not applicable (grid only)
   is_valid: >-
     invalid_reason is null (stored because every consumer filters on it).
     Validity is not eligibility: use is_feature_eligible for features

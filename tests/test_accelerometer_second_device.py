@@ -15,8 +15,7 @@ import pandas as pd
 import pytest
 
 from cortex2_engine.accelerometer import (
-    feature_tables,
-    grid_5hz,
+    acc_intensity_features,
     preprocess,
     quality_tables,
 )
@@ -61,8 +60,7 @@ def _rows(*devices) -> pd.DataFrame:
 
 def _run(df, seconds):
     res = preprocess(df, window=(T0, T0 + seconds * 1000))
-    grid = grid_5hz(res.native, res.segments)
-    return res, grid, quality_tables(res, grid)
+    return res, quality_tables(res)
 
 
 def _sum(q, col) -> float:
@@ -88,7 +86,7 @@ def test_slow_device_inside_fast_device_is_not_flagged(fast):
     rng = np.random.default_rng(fast)
     a = _device(5, 0, 30, rng)
     b = _device(fast, 0, 30, rng, offset_ms=7, scale=1.0003, walk=False, gravity_axis=0)
-    res, _, q = _run(_rows(a, b), 30)
+    res, q = _run(_rows(a, b), 30)
     assert _n_multi(res) == 0
     assert res.native["is_valid"].all()
     if fast == 50:
@@ -101,7 +99,7 @@ def test_slow_device_inside_fast_device_is_not_flagged(fast):
     rng = np.random.default_rng(10)
     a = _device(5, 0, 120, rng)
     b = _device(10, 0, 120, rng, offset_ms=7, scale=1.0003, walk=False, gravity_axis=0)
-    res, _, _ = _run(_rows(a, b), 120)
+    res, _ = _run(_rows(a, b), 120)
     assert (res.native["invalid_reason"] == "multi_source").all()
 
 
@@ -115,7 +113,7 @@ def test_same_rate_offset_devices_are_flagged(rate, seconds, fraction):
     offset = fraction * 1000 / rate
     a = _device(rate, 0, seconds, rng, jitter_ms=jitter)
     b = _device(rate, 0, seconds, rng, offset_ms=offset, jitter_ms=jitter, walk=False)
-    res, _, _ = _run(_rows(a, b), seconds)
+    res, _ = _run(_rows(a, b), seconds)
     assert _n_multi(res) >= 0.99 * len(res.native)
 
 
@@ -125,13 +123,13 @@ def test_same_phase_devices_shared_ms_left_unresolved():
     # no lag pattern reads as two clocks, so nothing is multi_source. Shared
     # milliseconds are never averaged: they are source_ambiguous, which
     # splits the record into hundreds of segments, so completeness reads
-    # about 1 (0.92-1.02) and the filter features never settle. The unshared
+    # about 1 (0.92-1.02). The unshared
     # rows of both devices stay valid (documented limitation); the symptom
     # is a high same_ms_conflict_share in the quality footer.
     rng = np.random.default_rng([5, 0])
     a = _device(5, 0, 300, rng, jitter_ms=0.5)
     b = _device(5, 0, 300, rng, jitter_ms=0.5, walk=False)
-    res, grid, q = _run(_rows(a, b), 300)
+    res, q = _run(_rows(a, b), 300)
     assert _n_multi(res) == 0
     assert set(res.native["value_source"].astype(str)) == {"observed", "unresolved"}
     ambiguous = int((res.native["invalid_reason"] == "source_ambiguous").sum())
@@ -140,10 +138,8 @@ def test_same_phase_devices_shared_ms_left_unresolved():
     assert q.report["same_ms_conflict_share"] == ambiguous / len(res.native) > 0.3
     assert len(res.segments) > 300
     assert 0.9 < _completeness(q) < 1.05
-    ep = feature_tables(res, grid, q.report).epochs
-    for name in ("hpfvm_mg", "sma_dynamic_mg"):
-        e = ep[ep["feature"] == name]
-        assert e["value"].isna().all() and (e["reason"] == "filter_settling").all()
+    # The symptom shows in the supported time too: pairs do not cross the splits.
+    assert _sum(q, "supported_pair_ms") < 0.5 * 300_000
 
 
 def test_conflict_inside_multi_source_counts_in_the_footer():
@@ -155,7 +151,7 @@ def test_conflict_inside_multi_source_counts_in_the_footer():
     b = _device(10, 0, 120, rng, offset_ms=7, scale=1.0003, walk=False, gravity_axis=0)
     df = _rows(a, b)
     extra = df.iloc[[300]].assign(x=df["x"].iloc[300] + 0.5)
-    res, _, q = _run(pd.concat([df, extra], ignore_index=True), 120)
+    res, q = _run(pd.concat([df, extra], ignore_index=True), 120)
     assert _n_multi(res) == len(res.native)
     assert (res.native["value_source"] == "unresolved").sum() == 1
     assert q.report["n_native_same_ms_conflict"] == 1
@@ -185,7 +181,7 @@ def test_short_second_device_is_left_valid(rate, seconds, start_s, length_s):
         walk=False,
         gravity_axis=0,
     )
-    res, _, q = _run(_rows(a, b), seconds)
+    res, q = _run(_rows(a, b), seconds)
     assert _n_multi(res) == 0
     invalid = res.native.loc[~res.native["is_valid"], "invalid_reason"]
     assert (invalid == "source_ambiguous").all()
@@ -196,37 +192,38 @@ def test_short_second_device_is_left_valid(rate, seconds, start_s, length_s):
     assert _sum(q, "ms_run_uncertain") > 0.999 * seconds * 1000
 
 
-def test_half_period_pair_reads_as_double_rate_and_grid_mixes_orientations():
+def test_half_period_pair_reads_as_double_rate():
     # Two 5 Hz devices half a period apart read as one 10 Hz device. The
     # doubled expected rate hides the extra rows from completeness; only the
-    # value review flag shows it. The anti-alias grid averages the two
-    # devices' axes, so grid VM reads about 0.71 g for two devices at 90 deg.
+    # value review flag shows it. No reading is averaged across
+    # the devices, and native MAD is unavailable at the doubled rate.
     rng = np.random.default_rng(100)
     a = _device(5, 0, 300, rng, jitter_ms=0.0)
     b = _device(
         5, 0, 300, rng, offset_ms=100, jitter_ms=0.0, walk=False, gravity_axis=0
     )
-    res, grid, q = _run(_rows(a, b), 300)
+    res, q = _run(_rows(a, b), 300)
     assert _n_multi(res) == 0
     assert res.runs["rate_bin_hz"].tolist() == [10.0]
     assert res.runs["value_pattern_unexplained"].all()
     assert abs(_completeness(q) - 1.0) < 0.01
-    g = grid[grid["is_valid"]][["x_g", "y_g", "z_g"]].to_numpy()
-    assert 0.65 < np.sqrt((g**2).sum(1)).mean() < 0.77
+    vm = np.sqrt((res.native[["x_g", "y_g", "z_g"]].to_numpy() ** 2).sum(axis=1))
+    assert 0.95 < vm.mean() < 1.05
+    f = acc_intensity_features(res, q.report, features="mad_native_10hz").epochs
+    assert (f["reason"] == "rate_not_supported").all()
 
 
 def test_second_device_start_edge_at_50hz():
     # At a detected 50 Hz second device the first ~0.3 s of it stays valid,
     # in the first device's segment (28 rows in each of 30 draws of this
-    # record). Its grid slots are filter edges, but native rows alternate
-    # between the devices. A 60 s second device at 50 Hz is not detected at
+    # record): native rows alternate between the devices. A 60 s second device at 50 Hz is not detected at
     # all (test_short_second_device_is_left_valid).
     rng = np.random.default_rng([50, 3, 0])
     a = _device(50, 0, 180, rng, jitter_ms=0.0)
     b = _device(
         50, 60.0037, 90, rng, scale=1.005, jitter_ms=0.3, walk=False, gravity_axis=0
     )
-    res, _, _ = _run(_rows(a, b), 180)
+    res, _ = _run(_rows(a, b), 180)
     nat = res.native
     t = nat["timestamp_ms"]
     inside = t.between(b[0].min(), b[0].max())
@@ -243,13 +240,13 @@ def test_detected_second_device_also_excludes_seconds_of_the_first():
     # 1 ms): its whole span is multi_source, and so are about 3 s of the
     # first device after it ends and one row before it starts (mechanism
     # inferred). Those seconds leave both the native denominator
-    # (multi-source time) and canonical coverage (window-based slots).
+    # (multi-source time) and slot occupancy (window-based bins).
     rng = np.random.default_rng([5, 10, 0])
     a = _device(5, 0, 1200, rng, jitter_ms=0.0)
     b = _device(
         5, 400.037, 300, rng, scale=1.005, jitter_ms=1.0, walk=False, gravity_axis=0
     )
-    res, _, q = _run(_rows(a, b), 1200)
+    res, q = _run(_rows(a, b), 1200)
     nat = res.native
     t, multi = nat["timestamp_ms"], nat["invalid_reason"] == "multi_source"
     b0, b1 = b[0].min(), b[0].max()
@@ -258,6 +255,5 @@ def test_detected_second_device_also_excludes_seconds_of_the_first():
     assert b0 - t[multi & (t < b0)].min() <= 100
     assert abs(_completeness(q) - 1.0) < 0.002
     multi_share = _sum(q, "ms_multi_source") / 1_200_000
-    supported = _sum(q, "n_grid_slot_assigned") + _sum(q, "n_grid_interp_supported")
-    coverage = supported / _sum(q, "n_grid_expected")
+    coverage = _sum(q, "n_slots_occupied") / _sum(q, "n_slots_expected")
     assert abs(coverage - (1 - multi_share)) < 0.002

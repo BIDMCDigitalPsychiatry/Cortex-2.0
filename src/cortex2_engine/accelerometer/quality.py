@@ -1,21 +1,25 @@
 """Standardized data quality of one device's preprocessed accelerometer record.
 
-:func:`quality_tables` reads the outputs of :func:`pipeline.preprocess` and
-:func:`pipeline.grid_5hz` once and returns four additive tables: UTC epochs,
-local days, interval and gap histograms, and one record row. It adds no
-preprocessing: runs, segments, validity, eligibility and grid provenance are taken as
-given. Every stored value is an integer count, a millisecond total or a float
-sum, so days and the record are sums of epochs and ratios are formed only
-after summing (the ``derived:`` blocks of ``schema_specs/acc_quality_*.yaml``).
+:func:`quality_tables` reads the output of :func:`pipeline.preprocess` once
+and returns four additive tables: UTC epochs, local days, interval and gap
+histograms, and one record row. It adds no preprocessing and creates no
+sample: runs, segments, validity and eligibility are taken as given. Every
+stored value is an integer count, a millisecond total or a float sum, so days
+and the record are sums of epochs and ratios are formed only after summing
+(the ``derived:`` blocks of ``schema_specs/acc_quality_*.yaml``).
 
 Expected counts never come from stored rows. Every in-window millisecond is in
-exactly one of seven time states (:data:`TIME_STATES`), built from the rate
+exactly one of five time states (:data:`TIME_STATES`), built from the rate
 runs and the multi-source events; the native expected count is time times
-rate, and the expected grid slots are arithmetic. Silence carries no rate
-(``gap_carry="none"``); the midpoint carry is a labelled sensitivity
-analysis, and an external rate enters only with its provenance. Days follow rule A in an
-explicit IANA zone (:func:`day_starts_utc_ms`). The definitions are in
+rate, and the expected occupancy bins are arithmetic. Silence carries no
+rate, and an external rate enters only with its provenance. Days follow rule A
+in an explicit IANA zone (:func:`day_starts_utc_ms`). The definitions are in
 ``docs/accelerometer/quality.md``.
+
+Two measures of observed evidence are kept apart. *Occupancy* counts the
+200 ms bins that hold a feature-eligible reading. *Supported pair time* sums
+the intervals between readings that are one 5 Hz period apart. Neither one
+moves, adds or repeats a reading, and an empty bin stays empty.
 
 Calibration figures are record-level diagnostics of the gravity reading in
 still blocks. This module does not infer non-wear, sleep or malfunction, score a
@@ -35,7 +39,6 @@ import numpy as np
 import pandas as pd
 
 from cortex2_engine.accelerometer.pipeline import (
-    GRID_VALUE_SOURCES,
     SLOT_MS,
     AccPreprocessResult,
     bridges_missing,
@@ -58,17 +61,23 @@ from cortex2_engine.accelerometer.tables import (
     is_int,
     is_real,
 )
+from cortex2_engine.accelerometer.timing import JITTER_TOL_REL, RATE_TOL_REL
+from cortex2_engine.windows.intervals import (
+    consecutive_pairs,
+    longest_in_bins,
+    shared_over_bins,
+)
 
 #: Enters ``quality_config_hash``. Increment this version whenever the quality
 #: tables change for the same inputs and settings; independent of
-#: ``pipeline.CODE_VERSION``, which covers preprocess and the grid.
-QUALITY_CODE_VERSION = "accq-1.0"
+#: ``pipeline.CODE_VERSION``, which covers preprocess.
+QUALITY_CODE_VERSION = "accq-2.0"
 # Longest epoch (1 h). Every rule-A day start strictly inside the window must
 # also be a multiple of epoch_ms, so no epoch straddles a day. An epoch_ms that
 # divides 60,000 (5, 6 or 10 s) meets this in every IANA zone with any HH:MM
 # boundary (offsets and transitions are whole minutes); 7 s never does.
 MAX_EPOCH_MS = 3_600_000
-# Rows per chunk of the native and grid passes, and the most epochs one chunk
+# Rows per chunk of the native passes, and the most epochs one chunk
 # spans (bounds the dense bincounts). Outputs do not depend on them.
 CHUNK_ROWS = 1 << 18
 CHUNK_EPOCHS = 1 << 16
@@ -88,8 +97,6 @@ TIME_STATES = (
     "run_binned",
     "run_uncertain",
     "run_rate_unknown",
-    "gap_carried",
-    "gap_carried_uncertain",
     "gap_rate_unknown",
 )
 #: ``invalid_class`` of acc_native.
@@ -103,34 +110,22 @@ _CLASS_OF_REASON = {
     "unit_unknown": "unavailable",
     "out_of_range": "confirmed_invalid",
 }
-#: Grid provenance categories 3-7 of acc_grid_5hz, by (value_source,
-#: is_valid, is_gap_filled); no other combination occurs.
-_GRID_CATEGORY = {
-    ("native_sample", True, False): "slot_assigned",
-    ("interpolated", True, False): "interp_supported",
-    ("interpolated", True, True): "interp_gap_filled",
-    ("aa_filtered", True, False): "filtered_supported",
-    ("aa_filtered", True, True): "filtered_gap_filled",
-    ("aa_filtered", False, False): "filter_edge",
-    ("aa_filtered", False, True): "filter_edge",
-}
-_GRID_CATEGORIES = tuple(dict.fromkeys(_GRID_CATEGORY.values()))
+#: Nominal rates (Hz) of an established 5 Hz segment: the snap window of the
+#: 5 Hz rate bin, both ends included. An irregular run measures 4.99 or 5.01.
+RATE_5HZ_MIN = 1000 / SLOT_MS * (1 - RATE_TOL_REL)
+RATE_5HZ_MAX = 1000 / SLOT_MS * (1 + RATE_TOL_REL)
+#: Longest departure of a supported pair from the 200 ms period: 150-250 ms,
+#: both ends included.
+SUPPORTED_PAIR_TOL_MS = SLOT_MS * JITTER_TOL_REL  # [PROVISIONAL]
 HISTOGRAMS = ("valid_interval_ms", "segment_gap_ms")
 DAILY_STATUS = ("computed", "deferred_unknown_timezone")
 #: Where a caller's expected rate comes from: rate hierarchy levels 1, 2 and
 #: 4 (docs/accelerometer/quality.md section 3). Level 3 is the record's own
 #: binned runs; level 5 is no rate (footer provenance ``none``).
 RATE_PROVENANCES = ("verified_protocol", "verified_device", "assumed")
-#: Silence policy: ``none`` (primary) carries no rate across silence;
-#: ``midpoint`` is the labelled sensitivity analysis (carry to the midpoint).
-GAP_CARRY = ("none", "midpoint")
 
 # Time states, in TIME_STATES order; the run classes are 1-3 (:func:`run_class`).
-_MS, _BINNED, RUN_UNCERTAIN, _UNKNOWN, _CARRIED, _CARRIED_UNC, _GAP_UNKNOWN = range(7)
-# State of silence next to a piece of each state (no neighbour: -1 -> last),
-# under the midpoint sensitivity; with no carry every silence is rate-unknown.
-_CARRY = np.array([_GAP_UNKNOWN, _CARRIED, _CARRIED_UNC, _GAP_UNKNOWN, _GAP_UNKNOWN])
-_NO_CARRY = np.full(_CARRY.size, _GAP_UNKNOWN)
+_MS, _BINNED, RUN_UNCERTAIN, _UNKNOWN, _GAP_UNKNOWN = range(5)
 
 # int32 epoch columns, in table order; x1000 and float columns follow.
 _INT_COLUMNS = (
@@ -147,26 +142,22 @@ _INT_COLUMNS = (
     "n_valid_intervals",
     "n_intervals_bridging_missing",
     "ms_intervals_bridging_missing",
-    "n_grid_expected",
-    "n_grid_slot_assigned",
-    "n_grid_interp_supported",
-    "n_grid_interp_gap_filled",
-    "n_grid_filtered_supported",
-    "n_grid_filtered_supported_weighted",
-    "n_grid_filtered_gap_filled",
-    "n_grid_filter_edge",
-    "n_grid_unavailable",
+    "n_native_eligible",
+    "n_slots_expected",
+    "n_slots_occupied",
+    "n_slot_collisions",
+    "n_eligible_cut_slot",
+    "n_supported_pairs",
+    "supported_pair_ms",
 )
 _I = {name: i for i, name in enumerate(_INT_COLUMNS)}
 _ROWS_AT = [_I[f"n_native_rows_{s}"] for s in TIME_STATES]
 _INVALID_AT = [_I[f"n_invalid_{r}"] for r in INVALID_REASONS]
 _CLASS_AT = [_I[f"n_invalid_binned_{c}"] for c in INVALID_CLASSES]
-_GRID_AT = [_I[f"n_grid_{c}"] for c in _GRID_CATEGORIES]
-_X1000_COLUMNS = ("native_expected_run_x1000", "native_expected_gap_x1000")
+_X1000_COLUMNS = ("native_expected_run_x1000",)
 _FLOAT_COLUMNS = (
     "native_expected_measured",
     "native_expected_uncertain",
-    "filter_gap_weight_sum",
 )
 # Columns read by the quality pass (file mode reads only these).
 NATIVE_COLUMNS = (
@@ -179,13 +170,6 @@ NATIVE_COLUMNS = (
     "y_g",
     "z_g",
 )
-GRID_COLUMNS = (
-    "timestamp_ms",
-    "value_source",
-    "is_gap_filled",
-    "is_valid",
-    "filter_gap_weight",
-)
 
 # Quality arguments and constants behind ``quality_config_hash``.
 _QUALITY_SETTINGS = (
@@ -195,7 +179,6 @@ _QUALITY_SETTINGS = (
     "expected_rate_hz",
     "expected_rate_provenance",
     "expected_rate_reference",
-    "gap_carry",
     "constants",
     "quality_code_version",
 )
@@ -233,7 +216,7 @@ class AccQualityResult:
 
 @dataclass(frozen=True)
 class _Layout:
-    """Epoch grid of the window and the day bins that sum epochs."""
+    """Epoch layout of the window and the day bins that sum epochs."""
 
     epoch_ms: int
     k0: int  # first epoch index
@@ -254,7 +237,6 @@ class _Totals:
 
 def quality_tables(
     pre: AccPreprocessResult,
-    grid: pd.DataFrame,
     *,
     epoch_ms: int = 10_000,
     tz_name: str | None = None,
@@ -262,21 +244,18 @@ def quality_tables(
     expected_rate_hz: float | None = None,
     expected_rate_provenance: str | None = None,
     expected_rate_reference: str | None = None,
-    gap_carry: str = "none",
 ) -> AccQualityResult:
     """Quality tables of one preprocessed record.
 
-    Two chunked row passes (native, grid) and a few O(runs + segments)
-    interval sums; no sorting or conversion is performed. Native rows are read in
+    One chunked row pass and a few O(runs + segments) interval sums; no
+    sorting or conversion is performed. Native rows are read in
     chunks cut at multiples of UNIT_BLOCK_MS, so only the last eligible row
     carries across a chunk boundary.
 
     Args:
         pre: The result of :func:`pipeline.preprocess`, or of
             ``pipeline.read_preprocess_outputs(paths,
-            native_columns=NATIVE_COLUMNS, grid_columns=GRID_COLUMNS)``;
-            never modified.
-        grid: The :func:`pipeline.grid_5hz` table of the same call.
+            native_columns=NATIVE_COLUMNS)``; never modified.
         epoch_ms: UTC epoch length: a whole multiple of 200 ms, at most
             :data:`MAX_EPOCH_MS`.
         tz_name: IANA zone of the local days; None gives no day rows
@@ -290,9 +269,6 @@ def quality_tables(
             measure, ``assumed`` the estimated one.
         expected_rate_reference: Where a verified rate is documented;
             required for ``verified_*``.
-        gap_carry: ``"none"`` (primary): silence carries no rate.
-            ``"midpoint"``: the labelled sensitivity analysis that splits
-            silence at its midpoint and carries each neighbour's rate.
 
     Returns:
         The four tables and the footer report.
@@ -311,9 +287,7 @@ def quality_tables(
     rate, provenance = _expected_rate(
         expected_rate_hz, expected_rate_provenance, expected_rate_reference
     )
-    if not isinstance(gap_carry, str) or gap_carry not in GAP_CARRY:
-        raise ValueError(f"gap_carry must be one of {GAP_CARRY}; got {gap_carry!r}")
-    grid_t = check_preprocess_outputs(pre, grid)
+    check_preprocess_outputs(pre)
     ws, we = int(report["window_start_ms"]), int(report["window_end_ms"])
 
     k0, edges = epoch_layout(ws, we, epoch_ms)
@@ -330,11 +304,11 @@ def quality_tables(
     fsum = np.zeros((len(_FLOAT_COLUMNS), n_epochs))
     tot = _Totals(np.zeros(n_bins, np.int64))
 
-    pieces = _time_pieces(runs, report, ws, we, gap_carry == "midpoint")
+    pieces = _time_pieces(runs, report, ws, we)
     x1000 = _expected(pieces, lay, acc, fsum)
     _native_pass(native, segments, pieces, lay, acc, tot)
-    n_outside = _grid_pass(grid, grid_t, ws, we, lay, acc, fsum)
-    _unavailable_slots(segments, lay, acc)
+    lo, hi = _whole_slots(lay.edges)
+    acc[_I["n_slots_expected"]] = np.maximum(hi - lo, 0)
     _check_counts(acc, runs, report)
     gaps = _segment_spans(segments, ws, we, lay, tot)
 
@@ -358,7 +332,6 @@ def quality_tables(
         "expected_rate_hz": rate,
         "expected_rate_provenance": provenance,
         "expected_rate_reference": expected_rate_reference,
-        "gap_carry": gap_carry,
         # The hole/silence line: holes up to it inside a run are counted at
         # the run's rate (level 3); longer ones are silence.
         "max_gap_ms": max_gap,
@@ -370,6 +343,10 @@ def quality_tables(
         "same_ms_conflict_share": n_conflict / n_ms if n_ms else None,
         "constants": {
             "cal_sphere_axis_g": CAL_SPHERE_AXIS_G,
+            "slot_ms": SLOT_MS,
+            "rate_5hz_min": RATE_5HZ_MIN,
+            "rate_5hz_max": RATE_5HZ_MAX,
+            "supported_pair_tol_ms": SUPPORTED_PAIR_TOL_MS,
             "segment_gap_edges_ms": SEGMENT_GAP_EDGES_MS.tolist(),
         },
         # The preprocess run, so later tables can check they join its quality.
@@ -377,7 +354,7 @@ def quality_tables(
         "input_sha256": report["input_sha256"],
         "config_hash": report["config_hash"],
         "code_version": report["code_version"],
-        # The code that made these tables; the grid's is code_version.
+        # The code that made these tables; preprocess has code_version.
         "quality_code_version": QUALITY_CODE_VERSION,
         # The eligibility rule behind the n_native_eligible_* columns.
         "exclude_ambiguous_zero": report["config"]["exclude_ambiguous_zero"],
@@ -387,7 +364,7 @@ def quality_tables(
         epochs=epochs,
         days=days,
         histograms=_histograms(starts, tot, gaps),
-        record=_record(report, tot, gaps, n_outside),
+        record=_record(report, tot, gaps),
         report=out_report,
     )
     for table in (out.epochs, out.days, out.histograms, out.record):
@@ -519,6 +496,16 @@ def _check_counts(
         )
 
 
+def _whole_slots(edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """First bin and end bin (exclusive) lying wholly inside each epoch.
+
+    Epochs start and end on bin edges, except where the window cuts one; a
+    bin the window cuts is not expected and its readings do not occupy it.
+    The end can precede the first: then no whole bin fits.
+    """
+    return -(-edges[:-1] // SLOT_MS), edges[1:] // SLOT_MS
+
+
 # ------------------------------------------------------------------ local days
 def day_starts_utc_ms(
     first_ms: int, last_ms: int, tz_name: str, boundary_local: str = "04:00"
@@ -609,22 +596,19 @@ def _rule_a_start_ms(day: dt.date, boundary: dt.time, zone: ZoneInfo) -> int:
 
 # ------------------------------------------------------------------ time states
 def _time_pieces(
-    runs: pd.DataFrame, report: Mapping[str, Any], ws: int, we: int, carry: bool
+    runs: pd.DataFrame, report: Mapping[str, Any], ws: int, we: int
 ) -> dict[str, np.ndarray]:
     """The window cut into sorted, disjoint pieces, each in one time state.
 
     Run r covers ``[start - h, end + h)`` with h half its period (``[start,
     end + 1)`` with no rate); consecutive runs meet at the midpoint between
     them inside one recording segment, or where their supports overlap.
-    Multi-source events win over runs. Silence is ``gap_rate_unknown``,
-    unless ``carry`` (the midpoint sensitivity): then silence between pieces
-    is split at its midpoint and each half carried from its neighbour
-    (:data:`_CARRY`); at the window ends from the one neighbour; with none
-    it is ``gap_rate_unknown``.
+    Multi-source events win over runs. Silence is ``gap_rate_unknown``: it
+    carries no neighbour's rate.
 
     Returns:
         ``lo``, ``hi`` (ms), ``state`` and, per piece, the integer bin rate
-        (binned and carried states), the nominal rate (uncertain states) and
+        (binned runs), the nominal rate (uncertain runs) and
         the measured rate (binned runs).
     """
     start = runs["start_ms"].to_numpy(np.int64)
@@ -657,39 +641,21 @@ def _time_pieces(
         ma, mb = np.clip(ma, ws, we), np.clip(mb, ws, we)
 
     pts = np.unique(np.r_[ws, we, run_lo, run_hi, ma, mb])
-    p_lo, p_hi = pts[:-1], pts[1:]
+    p_lo = pts[:-1]
     # Index -1 picks the trailing sentinel of each lookup (no run, no state).
     run = np.r_[run_idx, -1][_covering(run_lo, run_hi, p_lo)]
     in_ms = _covering(ma, mb, p_lo) >= 0
     state = np.where(in_ms, _MS, np.r_[cls, -1][run])
     run[in_ms] = -1
 
-    # Silence: each gap piece is split between its neighbours' carried states.
-    gap = state < 0
-    n = p_lo.size
-    prev = np.maximum.accumulate(np.where(gap, -1, np.arange(n)))
-    nxt = np.minimum.accumulate(np.where(gap, n, np.arange(n))[::-1])[::-1]
-    nxt[nxt == n] = -1
-    g_lo = np.where(prev >= 0, p_hi[prev], ws)
-    g_hi = np.where(nxt >= 0, p_lo[nxt], we)
-    split = np.where(prev >= 0, np.where(nxt >= 0, (g_lo + g_hi) // 2, g_hi), g_lo)
-    state_s, run_s = np.r_[state, -1], np.r_[run, -1]
-    g = np.flatnonzero(gap)
-    lo = np.r_[p_lo[~gap], p_lo[g], np.maximum(p_lo[g], split[g])]
-    hi = np.r_[p_hi[~gap], np.minimum(p_hi[g], split[g]), p_hi[g]]
-    to = _CARRY if carry else _NO_CARRY
-    state = np.r_[state[~gap], to[state_s[prev[g]]], to[state_s[nxt[g]]]]
-    run = np.r_[run[~gap], run_s[prev[g]], run_s[nxt[g]]]
-    keep = lo < hi
-    order = np.argsort(lo[keep], kind="stable")
-    lo, hi, state, run = (a[keep][order] for a in (lo, hi, state, run))
+    state = np.where(state < 0, _GAP_UNKNOWN, state)
     run[np.isin(state, (_MS, _UNKNOWN, _GAP_UNKNOWN))] = -1
     binned_s = np.r_[binned, False]
     rate_s = np.r_[np.nan_to_num(rate), 0.0]
     measured_s = np.r_[runs["rate_measured_hz"].to_numpy(np.float64), 0.0]
     return {
-        "lo": lo,
-        "hi": hi,
+        "lo": p_lo,
+        "hi": pts[1:],
         "state": state.astype(np.int8),
         "bin_hz": np.where(binned_s[run], np.rint(rate_s[run]), 0).astype(np.int64),
         "nominal_hz": rate_s[run],
@@ -717,32 +683,15 @@ def _covering(lo: np.ndarray, hi: np.ndarray, x: np.ndarray) -> np.ndarray:
     return np.where(inside, j, -1)
 
 
-def _by_epoch(
-    lo: np.ndarray, hi: np.ndarray, weight: np.ndarray, edges: np.ndarray
-) -> np.ndarray:
-    """Sum of ``weight * |[lo, hi) ∩ [edges[k], edges[k + 1])|`` for each k.
-
-    The intervals are sorted and disjoint. Evaluates the cumulative,
-    piecewise linear sum at the edges: O((K + I) log I), exact for integers.
-    """
-    if lo.size == 0:
-        return np.zeros(edges.size - 1, dtype=weight.dtype)
-    cum = np.r_[0, np.cumsum(weight * (hi - lo))]
-    j = np.searchsorted(lo, edges, "right") - 1
-    jj = np.maximum(j, 0)
-    at = cum[jj] + weight[jj] * (np.minimum(edges, hi[jj]) - lo[jj])
-    return np.diff(np.where(j >= 0, at, 0))
-
-
 def _expected(
     pieces: Mapping[str, np.ndarray], lay: _Layout, acc: np.ndarray, fsum: np.ndarray
 ) -> list[np.ndarray]:
-    """Time states and expected native counts per epoch; returns the x1000 pair."""
+    """Time states and expected native counts per epoch; returns the x1000 column."""
     lo, hi, state = pieces["lo"], pieces["hi"], pieces["state"]
 
     def by(states: tuple[int, ...], weight: np.ndarray) -> np.ndarray:
         sel = np.isin(state, states)
-        return _by_epoch(lo[sel], hi[sel], weight[sel], lay.edges)
+        return shared_over_bins(lo[sel], hi[sel], weight[sel], lay.edges)
 
     ones = np.ones(lo.size, dtype=np.int64)
     for s in range(len(TIME_STATES)):
@@ -751,9 +700,9 @@ def _expected(
         (_BINNED,), pieces["measured_hz"] / 1000
     )
     fsum[_FLOAT_COLUMNS.index("native_expected_uncertain")] = by(
-        (RUN_UNCERTAIN, _CARRIED_UNC), pieces["nominal_hz"] / 1000
+        (RUN_UNCERTAIN,), pieces["nominal_hz"] / 1000
     )
-    return [by((_BINNED,), pieces["bin_hz"]), by((_CARRIED,), pieces["bin_hz"])]
+    return [by((_BINNED,), pieces["bin_hz"])]
 
 
 # ------------------------------------------------------------------ row passes
@@ -799,7 +748,8 @@ def _native_pass(
     """Rows by state, reason, eligibility and batch; eligible intervals; still blocks.
 
     Intervals, the longest stretch and the calibration blocks use the
-    feature-eligible rows (``segment_id >= 0``), as the grid does.
+    feature-eligible rows (``segment_id >= 0``), as do the occupancy bins and
+    the supported pairs.
     """
     t_all = native["timestamp_ms"].to_numpy()
     reason_all = _codes(native["invalid_reason"], INVALID_REASONS)
@@ -810,6 +760,8 @@ def _native_pass(
     nominal = segments["nominal_hz"].to_numpy(np.float64)
     period, factor = 1000.0 / nominal, segments["support_period_factor"].to_numpy()
     p_lo, p_state = pieces["lo"], pieces["state"]
+    slot_lo, slot_hi = _whole_slots(lay.edges)
+    last_slot = None
     # Row code: an invalid row's reason (+ nr in binned-run time); a valid
     # row nr * 2 in binned-run time, nr * 2 + 1 in uncertain-run time, else
     # nr * 2 + 2.
@@ -851,8 +803,19 @@ def _native_pass(
         acc[_I["n_native_eligible_uncertain"], ep] += c[2] + c[3]
         acc[_I["n_native_ambiguous_zero"], ep] += c[1::2].sum(axis=0)
 
-        tv, sv = t[eligible], sv[eligible]
+        tv, sv, ev = t[eligible], sv[eligible], e[eligible]
         if tv.size:
+            slot = tv // SLOT_MS
+            whole = (slot >= slot_lo[ev]) & (slot < slot_hi[ev])
+            # Rows are in time order: a bin is first met where the bin changes.
+            first = np.r_[slot[0] != last_slot, slot[1:] != slot[:-1]]
+            last_slot = slot[-1]
+            c, e0, n = _bincount(ev, np.where(whole, np.where(first, 0, 1), 2), 3)
+            ep = slice(e0, e0 + n)
+            acc[_I["n_native_eligible"], ep] += c.sum(axis=0)
+            acc[_I["n_slots_occupied"], ep] += c[0]
+            acc[_I["n_slot_collisions"], ep] += c[1]
+            acc[_I["n_eligible_cut_slot"], ep] += c[2]
             xyz = [x[a:b][eligible] for x in xyz_all]
             _calibration_blocks(tv, sv, xyz, nominal, tot)
         if last is not None:
@@ -861,9 +824,8 @@ def _native_pass(
             last = (tv[-1], sv[-1])
         if tv.size < 2:
             continue
-        same = sv[1:] == sv[:-1]
-        dt_ms = np.diff(tv)[same]
-        t1, s1 = tv[1:][same], sv[1:][same]
+        pairs = consecutive_pairs(tv, sv).within()
+        dt_ms, t1, s1 = pairs.elapsed_ms, pairs.end_ms, pairs.key
         if not t1.size:
             continue
         bridged = bridges_missing(dt_ms, period[s1], factor[s1])
@@ -875,13 +837,16 @@ def _native_pass(
         acc[_I["ms_intervals_bridging_missing"], ep] += np.bincount(
             ev[bridged] - e0, weights=dt_ms[bridged], minlength=n
         ).astype(np.int64)
+        good = is_supported_pair(dt_ms, nominal[s1])
+        if good.any():
+            _supported_pairs(t1[good] - dt_ms[good], t1[good], lay, acc)
         day = lay.epoch_bin[ev]
         cut = np.flatnonzero(day[1:] != day[:-1]) + 1
         for d, part in zip(day[np.r_[0, cut]], np.split(dt_ms, cut)):
             counts = np.bincount(part)  # sparse over days: O(rows + max interval)
             k = np.flatnonzero(counts)
             tot.intervals.append(np.stack([np.full(k.size, d), k, counts[k]]))
-        _longest(tot.longest, t1 - dt_ms, t1, lay.bins)
+        longest_in_bins(tot.longest, t1 - dt_ms, t1, lay.bins)
 
 
 def _calibration_blocks(
@@ -902,99 +867,44 @@ def _calibration_blocks(
         tot.still_means.append(np.column_stack(means))
 
 
-def _grid_pass(
-    grid: pd.DataFrame,
-    t_all: np.ndarray,
-    ws: int,
-    we: int,
-    lay: _Layout,
-    acc: np.ndarray,
-    fsum: np.ndarray,
-) -> int:
-    """Grid rows by provenance category per epoch; returns the rows outside W."""
-    i0, i1 = np.searchsorted(t_all, [ws, we], "left")
-    src_all = _codes(grid["value_source"], GRID_VALUE_SOURCES)
-    valid_all = grid["is_valid"].to_numpy()
-    gap_all = grid["is_gap_filled"].to_numpy()
-    w_all = grid["filter_gap_weight"].to_numpy()
-    lut = np.full(len(GRID_VALUE_SOURCES) * 4, -1)  # -1: cannot occur
-    for (source, valid, gap), name in _GRID_CATEGORY.items():
-        lut[GRID_VALUE_SOURCES.index(source) * 4 + valid * 2 + gap] = (
-            _GRID_CATEGORIES.index(name)
-        )
-    supported = _GRID_CATEGORIES.index("filtered_supported")
-    filtered = [supported, _GRID_CATEGORIES.index("filtered_gap_filled")]
-    for a, b in chunks(t_all[i0:i1], 1, CHUNK_EPOCHS * lay.epoch_ms):
-        rows = slice(i0 + a, i0 + b)
-        w = w_all[rows]
-        cls = lut[src_all[rows] * 4 + valid_all[rows] * 2 + gap_all[rows]]
-        if np.any(cls < 0):
-            raise ValueError("grid rows with impossible provenance flags")
-        e = t_all[rows] // lay.epoch_ms - lay.k0
-        c, e0, n = _bincount(e, cls, len(_GRID_CATEGORIES))
-        ep = slice(e0, e0 + n)
-        acc[_GRID_AT, ep] += c
-        weighted = (cls == supported) & (w > 0)
-        acc[_I["n_grid_filtered_supported_weighted"], ep] += np.bincount(
-            e[weighted] - e0, minlength=n
-        )
-        cat6 = np.isin(cls, filtered)  # provenance 6: valid aa_filtered rows
-        fsum[_FLOAT_COLUMNS.index("filter_gap_weight_sum"), ep] += np.bincount(
-            e[cat6] - e0, weights=w[cat6], minlength=n
-        )
-    return int(t_all.size - (i1 - i0))
+def is_supported_pair(dt_ms: np.ndarray, nominal_hz: np.ndarray) -> np.ndarray:
+    """Whether the time between two readings of one segment counts as observed.
+
+    The segment has an established 5 Hz rate and the readings are 150-250 ms
+    apart. An unknown rate (NaN) establishes no period.
+    """
+    at_5hz = (nominal_hz >= RATE_5HZ_MIN) & (nominal_hz <= RATE_5HZ_MAX)
+    return at_5hz & (np.abs(dt_ms - SLOT_MS) <= SUPPORTED_PAIR_TOL_MS)
 
 
-def _unavailable_slots(segments: pd.DataFrame, lay: _Layout, acc: np.ndarray) -> None:
-    """Expected slots per epoch, and the unavailable ones among the missing."""
-    slot_edges = -(-lay.edges // SLOT_MS)
-    acc[_I["n_grid_expected"]] = np.diff(slot_edges)
-    n = segments["n_grid_rows"].to_numpy(np.int64)
-    g_lo = segments["grid_start_ms"].to_numpy(np.int64, na_value=0)[n > 0] // SLOT_MS
-    g_hi = g_lo + n[n > 0]
-    none = segments["grid_unavailable_reason"].notna().to_numpy()
-    u_lo = -(-segments["start_ms"].to_numpy(np.int64)[none] // SLOT_MS)
-    u_hi = segments["end_ms"].to_numpy(np.int64)[none] // SLOT_MS + 1
-    # Unavailable slots minus those inside a neighbouring grid span.
-    pts = np.unique(np.r_[u_lo, u_hi, g_lo, g_hi])
-    lo, hi = pts[:-1], pts[1:]
-    keep = (_covering(u_lo, u_hi, lo) >= 0) & (_covering(g_lo, g_hi, lo) < 0)
-    ones = np.ones(int(keep.sum()), dtype=np.int64)
-    count = _by_epoch(lo[keep], hi[keep], ones, slot_edges)
-    acc[_I["n_grid_unavailable"]] = count
-    present = acc[_I["n_grid_slot_assigned"] : _I["n_grid_unavailable"]].sum(axis=0)
-    present -= acc[_I["n_grid_filtered_supported_weighted"]]
-    if np.any(count > acc[_I["n_grid_expected"]] - present):
-        raise ValueError("grid rows lie in slots of segments with no grid")
+def _supported_pairs(
+    a: np.ndarray, b: np.ndarray, lay: _Layout, acc: np.ndarray
+) -> None:
+    """Adds sorted, disjoint supported pairs ``[a, b)`` to the epoch columns.
+
+    A pair is counted at the epoch of its later reading. Its time is divided
+    at the epoch edge, so every millisecond is counted once and a pair never
+    lends time to an epoch it does not cover.
+    """
+    e = b // lay.epoch_ms - lay.k0
+    acc[_I["n_supported_pairs"]] += np.bincount(e, minlength=acc.shape[1]).astype(
+        np.int32
+    )
+    k0 = int(a[0]) // lay.epoch_ms - lay.k0
+    k1 = int(e[-1]) + 1
+    acc[_I["supported_pair_ms"], k0:k1] += shared_over_bins(
+        a, b, np.ones(a.size, dtype=np.int64), lay.edges[k0 : k1 + 1]
+    ).astype(np.int32)
 
 
 # ------------------------------------------------------------------ days, record
-def _longest(
-    longest: np.ndarray, a: np.ndarray, b: np.ndarray, bins: np.ndarray
-) -> None:
-    """``longest[d] = max(longest[d], |[a, b) ∩ bin d|)`` for sorted disjoint spans."""
-    keep = b > a
-    a, b = a[keep], b[keep]
-    if not a.size:
-        return
-    da = np.searchsorted(bins, a, "right") - 1
-    n = np.searchsorted(bins, b - 1, "right") - da
-    d = np.repeat(da, n) + np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
-    length = np.minimum(np.repeat(b, n), bins[d + 1]) - np.maximum(
-        np.repeat(a, n), bins[d]
-    )
-    first = np.flatnonzero(np.r_[True, d[1:] != d[:-1]])
-    days = d[first]
-    longest[days] = np.maximum(longest[days], np.maximum.reduceat(length, first))
-
-
 def _segment_spans(
     segments: pd.DataFrame, ws: int, we: int, lay: _Layout, tot: _Totals
 ) -> dict[str, np.ndarray]:
     """Segment gaps (gap_gt_max) and the time with no eligible row between segments."""
     start = segments["start_ms"].to_numpy(np.int64)
     end = segments["end_ms"].to_numpy(np.int64)
-    _longest(tot.longest, np.r_[ws, end], np.r_[start, we], lay.bins)
+    longest_in_bins(tot.longest, np.r_[ws, end], np.r_[start, we], lay.bins)
     split = np.flatnonzero((segments["split_reason"] == "gap_gt_max").to_numpy())
     return {
         "gap_ms": start[split] - end[split - 1],
@@ -1063,7 +973,6 @@ def _record(
     report: Mapping[str, Any],
     tot: _Totals,
     gaps: Mapping[str, np.ndarray],
-    n_outside: int,
 ) -> pd.DataFrame:
     """The one record row: unit days, metadata presence, record-level values."""
     sources = [d["unit_source"] for d in report["units"]["days"]]
@@ -1073,7 +982,6 @@ def _record(
     row.update({f"has_{k}": meta.get(k) is not None for k in DEVICE_METADATA_KEYS})
     row["n_segment_gaps"] = gaps["gap_ms"].size
     row["longest_no_valid_ms"] = int(tot.longest.max())
-    row["n_grid_rows_outside_window"] = n_outside
     row.update(_calibration(tot))
     out = pd.DataFrame({k: [v] for k, v in row.items()})
     ints = [c for c in out.columns if c.startswith(("n_", "cal_n_"))]
@@ -1148,12 +1056,36 @@ def _codes(series: pd.Series, words: tuple[str, ...]) -> np.ndarray:
     return lut[codes]
 
 
-def acc_missingness(quality_epochs: pd.DataFrame) -> pd.DataFrame:
-    """Summarize the grid and native evidence in each ordered quality epoch.
+#: Observation states of an epoch, from its rows alone.
+MISSINGNESS_STATES = (
+    "no_whole_slot",
+    "complete",
+    "partial",
+    "no_samples",
+    "invalid_only",
+    "valid_not_eligible",
+)
 
-    Pass the complete epochs table for one record. Count interruptions once
-    at the first empty epoch after a nonempty epoch. The first epoch can
-    already be empty, in which case the start of that gap is unknown.
+
+def acc_missingness(quality_epochs: pd.DataFrame) -> pd.DataFrame:
+    """Classify the observations of each ordered quality epoch.
+
+    Pass the complete epochs table for one record. Nothing is filled: a bin
+    without a feature-eligible reading is empty, and an epoch without one is
+    missing, not zero.
+
+    Returns:
+        One row per epoch: ``state``; ``n_slots_empty``; ``slot_occupancy``,
+        the occupied share of the expected bins, missing in state
+        ``no_whole_slot`` (no whole bin fits, so there is no denominator);
+        and ``empty_onset``, true at the first epoch without an eligible
+        reading after one with. The first epoch can already be empty, in
+        which case the start of that gap is unknown.
+
+        States: ``complete`` (every bin occupied), ``partial`` (some eligible
+        reading), ``no_samples`` (no row at all), ``invalid_only`` (rows, none
+        valid) and ``valid_not_eligible`` (valid rows, none feature-eligible:
+        all-zero vectors).
     """
     e = quality_epochs
     t = e["epoch_start_ms"]
@@ -1161,45 +1093,20 @@ def acc_missingness(quality_epochs: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("Pass ordered, unique quality epochs for one record")
     rows = sum(e[f"n_native_rows_{state}"] for state in TIME_STATES)
     invalid = sum(e[f"n_invalid_{reason}"] for reason in INVALID_REASONS)
-    expected = e["n_grid_expected"]
-    supported = (
-        e.n_grid_slot_assigned + e.n_grid_interp_supported + e.n_grid_filtered_supported
-    )
-    filled = e.n_grid_interp_gap_filled + e.n_grid_filtered_gap_filled
-    missing = expected - supported - filled - e.n_grid_filter_edge
-    empty = (expected > 0) & (missing == expected)
-    states = (
-        "outside_grid",
-        "complete",
-        "partial",
-        "unsupported",
-        "no_samples",
-        "invalid_only",
-        "valid_without_grid",
-    )
+    expected, occupied = e["n_slots_expected"], e["n_slots_occupied"]
+    seen = e["n_native_eligible"] > 0
     code = np.select(
-        [
-            expected == 0,
-            supported == expected,
-            supported > 0,
-            ~empty,
-            rows == 0,
-            rows == invalid,
-        ],
-        list(range(6)),
-        default=6,
+        [expected == 0, occupied == expected, seen, rows == 0, rows == invalid],
+        list(range(5)),
+        default=5,
     )
     out = pd.DataFrame(
         {
             "epoch_start_ms": t,
-            "state": pd.Categorical.from_codes(code, states),
-            "n_expected": expected,
-            "n_supported": supported,
-            "n_gap_filled": filled,
-            "n_filter_edge": e.n_grid_filter_edge,
-            "n_missing": missing,
-            "coverage": supported / expected.where(expected > 0),
-            "empty_onset": empty & (missing < expected).shift(fill_value=False),
+            "state": pd.Categorical.from_codes(code, MISSINGNESS_STATES),
+            "n_slots_empty": expected - occupied,
+            "slot_occupancy": occupied / expected.where(expected > 0),
+            "empty_onset": (expected > 0) & ~seen & seen.shift(fill_value=False),
         }
     )
     out.attrs.update(e.attrs)

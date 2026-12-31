@@ -1,5 +1,5 @@
 name: acc_quality_day
-version: '1.1'
+version: '2.0'
 description: >-
   Daily accelerometer data quality for a single device: one row per rule-A day
   [day_start_utc_ms, day_end_utc_ms) that overlaps the window W, in the
@@ -27,15 +27,11 @@ required:
   ms_run_binned: int64
   ms_run_uncertain: int64
   ms_run_rate_unknown: int64
-  ms_gap_carried: int64
-  ms_gap_carried_uncertain: int64
   ms_gap_rate_unknown: int64
   n_native_rows_multi_source: int64
   n_native_rows_run_binned: int64
   n_native_rows_run_uncertain: int64
   n_native_rows_run_rate_unknown: int64
-  n_native_rows_gap_carried: int64
-  n_native_rows_gap_carried_uncertain: int64
   n_native_rows_gap_rate_unknown: int64
   n_native_valid_binned: int64
   n_native_valid_uncertain: int64
@@ -56,20 +52,16 @@ required:
   n_valid_intervals: int64
   n_intervals_bridging_missing: int64
   ms_intervals_bridging_missing: int64
-  n_grid_expected: int64
-  n_grid_slot_assigned: int64
-  n_grid_interp_supported: int64
-  n_grid_interp_gap_filled: int64
-  n_grid_filtered_supported: int64
-  n_grid_filtered_supported_weighted: int64
-  n_grid_filtered_gap_filled: int64
-  n_grid_filter_edge: int64
-  n_grid_unavailable: int64
+  n_native_eligible: int64
+  n_slots_expected: int64
+  n_slots_occupied: int64
+  n_slot_collisions: int64
+  n_eligible_cut_slot: int64
+  n_supported_pairs: int64
+  supported_pair_ms: int64
   native_expected_run_x1000: int64
-  native_expected_gap_x1000: int64
   native_expected_measured: float64
   native_expected_uncertain: float64
-  filter_gap_weight_sum: float64
   n_segment_gaps: int64
   longest_no_valid_ms: int64
 optional: {}
@@ -83,7 +75,7 @@ derived:
     the local calendar date D in tz_name whose rule-A start is
     day_start_utc_ms
   day_length_ms: day_end_utc_ms - day_start_utc_ms (real length)
-  ms_in_window: sum of the seven ms_* columns
+  ms_in_window: sum of the five ms_* columns
   is_partial_day: ms_in_window < day_length_ms
   n_epochs: >-
     number of acc_quality_epoch rows with day_start_utc_ms <= epoch_start_ms

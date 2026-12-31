@@ -1,4 +1,4 @@
-"""Runs the unified 5 Hz accelerometer workflow on synthetic data.
+"""Runs the accelerometer workflow on synthetic data.
 
     PYTHONPATH=src python examples/accelerometer/run_demo.py [--out FOLDER]
 
@@ -6,7 +6,8 @@ It writes a small synthetic export (one participant, two New York study days
 across the spring clock change, one participant without any file), then:
 
 1. runs the four reporting measures;
-2. asks for MAD alone: nothing is read again;
+2. asks for MAD alone: nothing is read again, and its values are shown beside
+   their coverage and candidate rule;
 3. tightens the eligibility rules with ``eligibility_only``: only the
    eligibility stage is recomputed, from saved ten-second summaries.
 
@@ -25,12 +26,13 @@ import yaml
 
 from cortex2_engine.accelerometer.study import (
     load_profile,
+    read_measure_evidence,
     read_study_table,
     run_accelerometer_study,
 )
 
 REPO = Path(__file__).resolve().parents[2]
-PROFILE = REPO / "configs" / "accelerometer" / "four_measure_v1.yaml"
+PROFILE = REPO / "configs" / "accelerometer" / "four_measure_v2.yaml"
 HOUR = 3_600_000
 
 
@@ -38,7 +40,8 @@ def recording(start_ms: int, hours: float, seed: int) -> pd.DataFrame:
     """5 Hz rows in g: rest, with a bout of movement every quarter hour."""
     rng = np.random.default_rng(seed)
     n = int(hours * 3600 * 5)
-    t = start_ms + 200 * np.arange(n) + rng.integers(-8, 9, n)
+    # 100 ms into the 200 ms occupancy bins, so jitter crosses no bin edge.
+    t = start_ms + 100 + 200 * np.arange(n) + rng.integers(-8, 9, n)
     s = (t - start_ms) / 1000
     amp = np.where(np.sin(2 * np.pi * s / 900) > 0.5, 0.25, 0.003)
     return pd.DataFrame(
@@ -47,6 +50,8 @@ def recording(start_ms: int, hours: float, seed: int) -> pd.DataFrame:
             "x": amp * np.sin(2 * np.pi * 1.2 * s) + rng.normal(0, 0.002, n),
             "y": amp * np.sin(2 * np.pi * 0.8 * s + 1) + rng.normal(0, 0.002, n),
             "z": 1 + amp * np.sin(2 * np.pi * 1.6 * s + 2) + rng.normal(0, 0.002, n),
+            # Without an id, files this far apart would be separate sources.
+            "device_id": "demo_phone",
         }
     )
 
@@ -97,8 +102,8 @@ def write_study(root: Path) -> Path:
     # The same study with stricter eligibility, for step 3.
     section = load_profile(PROFILE)
     for rules in section["eligibility"].values():
-        rules["min_slot_coverage"] = 1.0
-        rules["min_n_used"] = dict.fromkeys(rules["min_n_used"], 50)
+        for name in ("min_n_used", "min_occupied_slots"):
+            rules[name] = dict.fromkeys(rules.get(name, {}), 50)
         rules["min_window_epoch_coverage"] = 0.2
     (root / "study_strict.yaml").write_text(
         yaml.safe_dump({**study, "accelerometer": section}, sort_keys=False)
@@ -155,9 +160,10 @@ def main() -> None:
                 "participant_id",
                 "window_id",
                 "window_ms",
-                "n_grid_supported",
-                "n_grid_expected",
-                "slot_coverage",
+                "n_slots_occupied",
+                "n_slots_expected",
+                "slot_occupancy",
+                "supported_pair_ms",
                 "n_empty_onsets",
                 "observation_state",
             ]
@@ -166,21 +172,41 @@ def main() -> None:
 
     show(
         "2. MAD alone (reuses saved stages)",
-        run_accelerometer_study(config, measures="mad_uniform_5hz"),
+        run_accelerometer_study(config, measures="mad_native_5hz"),
+    )
+    evidence = read_measure_evidence(first["root"], "mad_native_5hz")
+    print(
+        evidence.dropna(subset="value")[
+            [
+                "epoch_start_ms",
+                "value",
+                "n_used",
+                "n_slots_occupied",
+                "n_slots_expected",
+                "supported_pair_ms",
+                "rule_status",
+                "rule_result",
+                "is_eligible",
+            ]
+        ]
+        .head(3)
+        .round(2)
+        .to_string(index=False)
     )
 
     strict = run_accelerometer_study(root / "study_strict.yaml", eligibility_only=True)
     show("3. Stricter eligibility, no raw read", strict)
     eligible, _ = read_study_table(tables / "eligibility_day.parquet")
     print(
-        eligible[eligible["profile"] == "four_measure_common_v1"][
+        eligible[eligible["profile"] == "three_measure_common_v1"][
             [
                 "participant_id",
                 "window_id",
                 "measure_id",
-                "n_epochs_eligible",
+                "n_epochs_passed",
                 "epoch_coverage",
                 "value",
+                "rule_result",
                 "is_eligible",
                 "reason",
             ]

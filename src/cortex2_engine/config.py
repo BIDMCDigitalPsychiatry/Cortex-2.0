@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
 
 import yaml
 from pydantic import BaseModel, Field
@@ -24,6 +24,16 @@ class StudyConfig(BaseModel):
     output_dir: Path
     windows: WindowsConfig
     streams: Dict[str, StreamConfig] = Field(default_factory=dict)
+    # Optional sensor-neutral tables, CSV or Parquet. Each workflow says which it
+    # uses (docs/accelerometer/study_inputs.md).
+    analysis_windows: Path | None = None
+    source_intervals: Path | None = None
+    episode_links: Path | None = None
+    # Settings of the ambient light workflow, or the path of a profile. Only that
+    # workflow checks them, so other workflows can read any study file.
+    ambient_light: Any = None
+    # Retired. The ambient light workflow says what replaces it.
+    source_ownership: Any = None
 
 
 def load_study_config(path: str | Path) -> StudyConfig:
@@ -53,4 +63,23 @@ def load_study_config(path: str | Path) -> StudyConfig:
                 base / stream.path
             ).resolve()
 
+    for name in ("analysis_windows", "source_intervals", "episode_links"):
+        table = getattr(config, name)
+        if table is not None and not table.is_absolute():
+            setattr(config, name, (base / table).resolve())
+
+    if isinstance(config.ambient_light, str):
+        config.ambient_light = str((base / config.ambient_light).resolve())
+
     return config
+
+
+def load_ambient_light_profile(path: str | Path) -> dict:
+    """Read the ambient_light section of a profile file."""
+    with Path(path).open("r") as f:
+        raw = yaml.safe_load(f)
+
+    if not isinstance(raw, dict) or "ambient_light" not in raw:
+        raise ValueError(f"{Path(path).name} has no 'ambient_light' section.")
+
+    return raw["ambient_light"]

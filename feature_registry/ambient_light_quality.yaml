@@ -1,0 +1,131 @@
+# Ambient light. Every entry describes recording or measurement quality of
+# observed readings; none describes exposure, behavior or health.
+# Units, types and null rules of each column: docs/ambient_light/field_dictionary.md.
+# A table name without a resolution stands for one table per kind of window.
+
+defaults:
+  category: observability
+  source_stream: ambient_light
+  engine: cortex2
+  native: false
+  personalized: false
+
+features:
+  ambient_light_source_state:
+    display_name: Source state
+    definition: What the source holds for the episode, with file counts and its declared interval.
+    tables: {integrity: [source_state, episode_start_ms, episode_end_ms, n_files_source, n_files_readable, n_files_empty, n_files_unreadable, n_files_in_episode, n_files_failed_on_read, boundary_known, boundary_status, source_start_ms, source_end_ms]}
+    settings: [ingestion.unreadable_files]
+    limitations: A file that was never exported looks like one that never existed.
+  ambient_light_devices:
+    display_name: Devices
+    definition: Which phone rows come from, and what makes them one phone.
+    tables: {integrity: [n_devices, n_rows_without_device], devices: [device_state, n_files_delivering, sensor_placements]}
+    settings: [ingestion.unidentified_files]
+    limitations: Without an id in the export the phone is unknown.
+  ambient_light_row_accounting:
+    display_name: Row accounting
+    definition: Where every row went. Delivered rows are valid, invalid, repeats or conflicts.
+    tables:
+      integrity: [rows_read, rows_without_time, rows_outside_episode, rows_delivered]
+      devices: [rows_in_episode, lux_missing, lux_malformed, lux_non_finite, lux_other_unit, lux_negative, n_invalid, n_repeats, n_conflicts, n_valid, n_times_conflict, n_times_invalid, rows_color_valid, rows_color_missing, rows_color_malformed, rows_color_invalid, first_reading_ms, last_reading_ms]
+      common_accounting: "*"
+    settings: []
+    limitations: Only files that reach the episode are read.
+  ambient_light_observation_state:
+    display_name: Observation state
+    definition: Why a window does or does not hold readings.
+    tables: {quality: [observation_state, source_status, source_available_ms, n_valid_outside_declared]}
+    settings: []
+    limitations: It cannot say why a phone did not record.
+  ambient_light_window:
+    display_name: Window
+    definition: Requested and used bounds of a window and what a week is counted from.
+    tables: {quality: [nominal_start_ms, nominal_end_ms, is_clipped, local_date, time_of_day, anchor, anchor_state, window_ms, n_hours, n_hours_with_reading, n_days, n_days_with_reading]}
+    settings: [time.day_start, time.week_start, time.timezone, time.resolutions]
+    limitations: One time zone per study.
+  ambient_light_valid_readings:
+    display_name: Valid readings
+    definition: Distinct observed times and admitted, rejected and disputed readings.
+    tables: {quality: [n_observed, n_valid, n_invalid, n_repeats, n_conflicts, n_times_conflict, n_times_invalid, first_reading_ms, last_reading_ms]}
+    settings: []
+    limitations: A count says nothing about covered time.
+  ambient_light_zero_readings:
+    display_name: Zero readings
+    definition: Admitted readings of exactly zero lux and runs of them. zero_fraction is zero_n / n_valid.
+    tables: {quality: [zero_n, zero_fraction, n_zero_runs_started, zero_run_median_readings, zero_run_longest_readings]}
+    settings: [observation_time.bout_gap_s]
+    limitations: A share of readings, not of time. A zero is a point, not a dark period, and does not tell darkness from a covered sensor.
+  ambient_light_color_validity:
+    display_name: Color validity
+    definition: Admitted readings by state of their color point. color_valid_fraction is color_valid_n / n_valid.
+    tables: {quality: [color_valid_n, color_missing_n, color_malformed_n, color_invalid_n, color_valid_fraction]}
+    settings: []
+    limitations: Valid means possible (x > 0, y > 0, x + y < 1), not accurate.
+  ambient_light_intervals:
+    display_name: Sampling intervals
+    definition: Time between consecutive admitted readings.
+    tables:
+      quality: [interval_n, interval_mean_ms, interval_sd_ms, bout_rate_hz]
+      sampling: [interval_p05_ms, interval_p25_ms, interval_p50_ms, interval_p75_ms, interval_p95_ms]
+      intervals: [from_ms, to_ms, n, fraction]
+      timing: "*"
+      timing_class: "*"
+    settings: [observation_time.bout_gap_s, observation_time.interval_edges_s]
+    limitations: Describes what was seen. No cadence is expected.
+  ambient_light_occupancy:
+    display_name: Occupied bins
+    definition: Bins of a fixed UTC grid that hold an admitted reading.
+    tables: {quality: [occupancy_bin_ms, n_occupancy_bins, n_occupancy_bins_cut, n_occupancy_bins_occupied, occupancy_fraction, n_empty_bin_runs, longest_empty_bin_run, reading_dispersion]}
+    settings: [time.segment_minutes]
+    limitations: Descriptive. An occupied bin is not a covered one.
+  ambient_light_bouts_and_gaps:
+    display_name: Bouts and gaps
+    definition: Readings that follow each other within the bout gap, and the silences between and around them.
+    tables:
+      quality: [n_bouts_started, bout_median_ms, bout_longest_ms, n_gaps_started, gap_median_ms, gap_longest_ms, gap_ms, edge_silence_ms]
+      durations: [kind, from_ms, to_ms, n, elapsed_ms]
+    settings: [observation_time.bout_gap_s, observation_time.duration_edges_s]
+    limitations: The length of a bout is a span between readings, not measured time. The cause of a gap is unknown.
+  ambient_light_repeated_values:
+    display_name: Repeated values
+    definition: Readings with the lux of the one before, and how concentrated values are.
+    tables:
+      quality: [adjacent_n, repeat_n, repeat_nonzero_n, repeat_fraction, repeat_run_longest_n]
+      sampling: [repeat_runs_n, repeat_run_median_n, positive_n, distinct_positive_n, most_common_positive_fraction, at_own_maximum_n, own_maximum_is_boundary]
+    settings: [observation_time.bout_gap_s]
+    limitations: Steady light repeats values as well.
+  ambient_light_boundary_readings:
+    display_name: Readings at a candidate limit
+    definition: Admitted readings at 150,000 lux or another stated value. They stay valid.
+    tables: {quality: [boundary_n, boundary_fraction], boundaries: [boundary_lux, n]}
+    settings: [measurement.candidate_boundary_lux]
+    limitations: The limit of the sensor is not documented.
+  ambient_light_eligibility:
+    display_name: Eligibility
+    definition: Whether a study's own rules allow the use of a window, apart from whether it can be computed.
+    tables:
+      eligibility: [rule_version, rule_status, is_computable, n_usable_hours, n_eligible_days, rule_result, is_eligible, reasons]
+      usable_hours: [time_of_day, n_usable_hours, n_needed]
+    settings: [eligibility.min_hour_readings, eligibility.min_hour_color_fraction, eligibility.min_usable_hours, eligibility.min_week_eligible_days, eligibility.min_window_eligible_days, eligibility.min_rolling_eligible_days]
+    limitations: No count of readings per hour is validated. The study profile leaves it undecided.
+  ambient_light_comparable_quality:
+    display_name: Comparable quality
+    definition: The fields that every sensor of the shared workflow reports for a window.
+    tables: {common_window: "*"}
+    settings: []
+    limitations: supported_ms and estimated_ms are null, because a reading covers no time.
+  ambient_light_screen_context:
+    display_name: Readings by screen state (optional)
+    definition: Admitted readings by the known screen state at their own time.
+    tables:
+      context: [screen_state, n_valid, n_valid_screen_on, n_valid_screen_off, n_valid_screen_unknown, screen_on_fraction, screen_known_fraction, screen_on_ms, screen_off_ms]
+      context_state: [stream, stream_state, stream_error]
+    settings: [context.max_screen_on_s, context.max_screen_off_s]
+    limitations: Shares of readings, not of time. Without an event the state is unknown, never off.
+  ambient_light_processing_status:
+    display_name: Processing status
+    definition: Whether an episode was completed, from what, and why not.
+    tables: {status: [processing_state, source_state, n_devices, raw_read, raw_read_reason, n_files_opened, n_screen_files_opened, stage_readings, stage_context, stage_windows, stage_eligibility, run_id, stop_reason, error_type, error]}
+    settings: []
+    limitations: A failed episode has a status row and nothing else.

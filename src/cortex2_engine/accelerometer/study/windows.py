@@ -23,13 +23,15 @@ counted in ``n_epochs_straddling`` and left out; no epoch value is prorated.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import numpy as np
 import pandas as pd
 
 from cortex2_engine.accelerometer.study.profile import EPOCH_MS, TimeSettings
+from cortex2_engine.io.study_tables import StudyInputError
+from cortex2_engine.windows.analysis_windows import load_analysis_windows
+from cortex2_engine.windows.intervals import clip_bounds
 from cortex2_engine.windows.local_time import DAY_MS, HOUR_MS, LocalClock
+from cortex2_engine.windows.pooling import pooled, whole_bins  # noqa: F401
 
 _FIXED = {"minute": 60_000, "five_minute": 300_000}
 WINDOW_COLUMNS = (
@@ -48,12 +50,13 @@ def _table(
 ) -> pd.DataFrame:
     start = np.asarray(start, dtype=np.int64)
     end = np.asarray(end, dtype=np.int64)
+    first, last = clip_bounds(start, end, lo, hi)
     table = pd.DataFrame(
         {
             "resolution": resolution,
             "window_id": list(ids),
-            "start_ms": np.clip(start, lo, hi),
-            "end_ms": np.clip(end, lo, hi),
+            "start_ms": first,
+            "end_ms": last,
             "nominal_start_ms": start,
             "nominal_end_ms": end,
             "local_date": None if dates is None else list(dates),
@@ -153,69 +156,42 @@ def build_windows(
 def epoch_ranges(
     slots: np.ndarray, start, end, epoch_ms: int = EPOCH_MS
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Row ranges of the whole epochs inside each window.
-
-    Args:
-        slots: Sorted epoch starts that have a row.
-        start, end: Clipped window bounds.
-
-    Returns:
-        ``a``, ``b``: rows ``slots[a:b]`` are whole epochs inside the window
-        (``slot >= start`` and ``slot + epoch_ms <= end``). ``n_inside``: the
-        number of whole epoch positions inside, with or without a row.
-        ``n_straddling``: epoch positions that overlap the window without
-        lying inside it (0, 1 or 2).
-    """
-    start = np.asarray(start, dtype=np.int64)
-    end = np.asarray(end, dtype=np.int64)
-    a = np.searchsorted(slots, start, "left")
-    b = np.maximum(np.searchsorted(slots, end - epoch_ms, "right"), a)
-    first_inside = -(-start // epoch_ms)
-    last_inside = end // epoch_ms
-    n_inside = np.maximum(last_inside - first_inside, 0)
-    overlapping = np.where(end > start, -(-end // epoch_ms) - start // epoch_ms, 0)
-    return a, b, n_inside, overlapping - n_inside
-
-
-def pooled(values: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Sum of ``values[a:b]`` for every window, without a loop."""
-    total = np.concatenate([[0], np.cumsum(values, dtype=np.float64)])
-    return total[b] - total[a]
+    """:func:`windows.pooling.whole_bins` for the workflow's ten-second epochs."""
+    return whole_bins(slots, start, end, epoch_ms)
 
 
 def supplied_for(
-    supplied: pd.DataFrame | None, participant_id: str
+    supplied: pd.DataFrame | None,
+    participant_id: str | None = None,
+    *,
+    episode_id: str | None = None,
 ) -> pd.DataFrame | None:
-    """Supplied windows of one participant, or None."""
+    """``window_id``, ``start_ms`` and ``end_ms`` of one episode, or None.
+
+    The workflow selects by ``episode_id``, after linking. ``participant_id``
+    alone is kept for direct callers and refused where it could mean windows
+    of several episodes.
+    """
     if supplied is None:
         return None
-    own = supplied[supplied["participant_id"].astype(str) == str(participant_id)]
-    return (
-        own.drop(columns="participant_id").reset_index(drop=True) if len(own) else None
+    name, wanted = (
+        ("participant_id", participant_id)
+        if episode_id is None
+        else ("episode_id", episode_id)
     )
+    own = supplied[supplied[name].astype(str) == str(wanted)]
+    if episode_id is None and "episode_id" in own and own["episode_id"].nunique() > 1:
+        raise StudyInputError(
+            "The participant has windows of several episodes. Select by episode_id."
+        )
+    own = own[["window_id", "start_ms", "end_ms"]]
+    return own.reset_index(drop=True) if len(own) else None
 
 
-def load_supplied_windows(path) -> pd.DataFrame:
-    """Reads analysis windows from a CSV file.
+def load_supplied_windows(path, *, naive="reject") -> pd.DataFrame:
+    """Reads analysis windows from a CSV or Parquet file, or a DataFrame.
 
-    Columns: ``participant_id``, ``window_id`` and either ``start_ms`` and
-    ``end_ms`` or ``start_utc`` and ``end_utc`` (ISO 8601; without an offset,
-    UTC). Bounds are kept to the millisecond.
+    See ``windows.analysis_windows`` for the columns and rules. The windows are
+    not linked to episodes yet.
     """
-    table = pd.read_csv(path, dtype={"participant_id": str, "window_id": str})
-    for name in ("start", "end"):
-        if f"{name}_ms" not in table:
-            if f"{name}_utc" not in table:
-                raise ValueError(f"The window file has no {name}_utc column.")
-            times = pd.to_datetime(table[f"{name}_utc"], utc=True, format="ISO8601")
-            table[f"{name}_ms"] = times.dt.as_unit("ns").astype("int64") // 1_000_000
-    missing: Sequence[str] = sorted(
-        {"participant_id", "window_id"} - set(table.columns)
-    )
-    if missing:
-        raise ValueError(f"The window file lacks {missing}.")
-    if (table["end_ms"] <= table["start_ms"]).any():
-        raise ValueError("A supplied window ends before it starts.")
-    if table.duplicated(["participant_id", "window_id"]).any():
-        raise ValueError("A window_id is repeated for one participant.")
-    return table[["participant_id", "window_id", "start_ms", "end_ms"]]
+    return load_analysis_windows(path, naive=naive)[0]

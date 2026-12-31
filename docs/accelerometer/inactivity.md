@@ -15,14 +15,14 @@ daily = result.days[[
 qualified = result.bouts.query("kind == 'screen_off'")
 ```
 
-Omit `screen` to compute motion alone. Pass one device and participant per call. The caller must match screen and accelerometer streams. The function checks for mixed identifiers within the screen table when present. It cannot establish that two deidentified streams belong together. The [preprocessing guide](intensity.md) describes native samples and source exclusions. No uniform grid or epoch aggregation is required.
+Omit `screen` to compute motion alone. Pass one device and participant per call. The caller must match screen and accelerometer streams. The function checks for mixed identifiers within the screen table when present. It cannot establish that two deidentified streams belong together. The [preprocessing guide](intensity.md) describes native samples and source exclusions. No epoch aggregation is required.
 
 ## Motion rule
 
 1. Use consecutive rows from the ordered native table. Both must have the same nonnegative segment ID and a nominal rate of 5 Hz. A row excluded during preprocessing breaks continuity even when its neighbors are close. Unrated segments provide no supported time. Other known rates raise an error.
 2. Let Δt be elapsed seconds and d the Euclidean distance between consecutive acceleration vectors in g. A pair supports the interval [earlier, later) if the axes are finite and the elapsed time is 150–250 ms inclusive. This is the existing ±25% normal-pair rule. A missing sample at 5 Hz usually produces about 400 ms and breaks the bout. Very short delivery intervals break it too.
 3. A supported pair contributes low motion when d ≤ `threshold_g_s` × Δt. The default 0.5 g/s preserves the historical comparison threshold. It is a tunable research choice. Use the actual interval, including for equality at the threshold.
-4. Join consecutive low pairs only. A high pair contributes observed time but ends the bout. An unsupported pair contributes neither observed nor inactive time. Never bridge, interpolate or add a final sample period. One low pair is sufficient.
+4. Join consecutive low pairs only. A high pair contributes observed time but ends the bout. An unsupported pair contributes neither observed nor inactive time. Never bridge a gap or add a final sample period. One low pair is sufficient.
 5. Use `day_starts_utc_ms` in the specified IANA timezone, starting at `day_boundary_local="04:00"` by default. Clip to the half-open observation window and split measured pairs at local boundaries. This preserves elapsed time on short and long daylight-saving days. Partial days remain in the output.
 
 ## Screen qualification

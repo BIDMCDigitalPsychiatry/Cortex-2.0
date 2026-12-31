@@ -1,31 +1,25 @@
 # Accelerometer preprocessing
 
 This reference describes signal processing, observation handling, assumptions
-and provenance for `preprocess` and `grid_5hz`. Column meanings: the schema YAMLs in
-`src/cortex2_engine/schema_specs/` (`acc_native`, `acc_grid_5hz`, `acc_runs`,
-`acc_segments`); measurements: [evidence.md](evidence.md); decisions (ids
+and provenance for `preprocess`. No reading is interpolated, resampled,
+filtered or filled. Column meanings: the schema YAMLs in
+`src/cortex2_engine/schema_specs/` (`acc_native`, `acc_runs`, `acc_segments`); measurements: [evidence.md](evidence.md); decisions (ids
 such as D3): [decisions.md](decisions.md).
 
 ## API
 
 ```python
-from cortex2_engine.accelerometer import preprocess, grid_5hz
+from cortex2_engine.accelerometer import preprocess
 from cortex2_engine.accelerometer.tables import write_table
 
 res = preprocess(df, config=None, window=None, device_metadata=None, record_unit=None)
-grid = grid_5hz(res.native, res.segments)
-write_table(grid, path, "acc_grid_5hz", res.report)  # likewise native, runs, segments
+write_table(res.native, path, "acc_native", res.report)  # likewise runs, segments
 ```
 
 - `preprocess` returns `native`, `runs`, `segments` and a JSON-ready `report`.
   The report holds a copy of every constant (`constants`) and
   `config_hash`, the hash of the configuration and the constants (B1).
-- `grid_5hz` is a separate step (B10). It reads the path, `q` and `edge_ms` of
-  each segment from `segments` and never changes its inputs. It rejects a
-  native and a segments table that are not from one `preprocess` call: first
-  by run id (below), then by an O(n) check of segment ids, boundaries and row
-  counts.
-- `write_table` writes any of the four tables to Parquet with the schema
+- `write_table` writes any of the three tables to Parquet with the schema
   checked and the caller's metadata (normally the report) in the footer. It
   never overwrites a file. `tables.read_table` reads such a file back.
 - **Report diagnostics.** Lists that grow with the record are capped; their
@@ -59,10 +53,9 @@ write_table(grid, path, "acc_grid_5hz", res.report)  # likewise native, runs, se
     code give the same id.
 
   `preprocess` stamps `run_id` on its three tables in
-  `DataFrame.attrs["cortex2.acc.run_id"]`, and `grid_5hz` stamps its grid
-  with the id of its inputs. In files the id is the footer's `run_id`, and
+  `DataFrame.attrs["cortex2.acc.run_id"]`. In files the id is the footer's `run_id`, and
   `read_table` restores the stamp from it. Identity checks reject missing or inconsistent metadata:
-  - `grid_5hz` and `quality_tables` reject in-memory tables that are not
+  - `quality_tables` and `acc_intensity_features` reject in-memory tables that are not
     all stamped with one id (`tables.check_same_stamp`);
   - `write_table` rejects a stamped table with metadata of another `run_id`
     or none, and metadata with a `run_id` for an unstamped table, and writes
@@ -101,8 +94,7 @@ write_table(grid, path, "acc_grid_5hz", res.report)  # likewise native, runs, se
 - **Memory (B13).** `preprocess` is O(n) in the in-window rows, besides the
   input frame, which the caller holds during the call; measured costs are in
   [evidence.md](evidence.md) (Cost). Split long records with `window=` and
-  `record_unit`. `grid_5hz` works in bounded blocks. Pass only the columns
-  used, and drop the input before `grid_5hz`. When the input comes from
+  `record_unit`. Pass only the columns used. When the input comes from
   Parquet through pyarrow, pyarrow's default memory pool (mimalloc on some
   platforms) can keep freed Arrow buffers in the process after the
   conversion to pandas, so the process footprint can exceed what the package
@@ -137,7 +129,7 @@ signals), **convention** (a plain choice with no data behind it).
 
 | Field | Default | Rule | Class | Basis and open risk |
 |---|---|---|---|---|
-| `max_gap_ms` | 1000 | A gap longer than this splits; exactly this is bridged (D3). Also the quality hole/silence line (quality.md 3): a non-default value is reported in the quality footer (`max_gap_ms_is_default`), not rejected. | heuristic | Project rule. Open: what bridging 1,000 ms means at different native rates. |
+| `max_gap_ms` | 1000 | A gap longer than this splits; exactly this does not (D3). Also the quality hole/silence line (quality.md 3): a non-default value is reported in the quality footer (`max_gap_ms_is_default`), not rejected. | heuristic | Project rule. Open: what a hole of 1,000 ms means at different native rates. |
 | `support_period_factor` | 1.5 | The `bridges_missing` factor (B6). | heuristic | Project rule (D2). Exact only while jitter is at most P/4 (section 7). |
 | `range_fallback_g` | 16.0 | Range limit when the device gives none (D8). | engineering | Project rule; a common phone sensor range. Devices with a smaller range: pass `declared_range_g`. |
 | `exclude_batch` | True | Batch-stamped rows are `batch_timing` (A4). | convention | A sensitivity switch. |
@@ -160,7 +152,7 @@ in the code.
 | Constant | Class | Basis |
 |---|---|---|
 | `RATE_BINS_HZ` | heuristic | Convention: the rates phone apps and research devices offer. |
-| `RATE_TOL_REL` | heuristic | Design: a ±10 % bin; slightly off-nominal synthetic streams (4.95 and 5.05 Hz) snap to 5 Hz; not validated. Shared rate-agreement tolerance: snapping a regular run to a bin (an irregular run never snaps), joining runs, the declared-rate match, the periodic-loss period and the slot band. |
+| `RATE_TOL_REL` | heuristic | Design: a ±10 % bin; slightly off-nominal synthetic streams (4.95 and 5.05 Hz) snap to 5 Hz; not validated. Shared rate-agreement tolerance: snapping a regular run to a bin (an irregular run never snaps), joining runs, the declared-rate match, the periodic-loss period and the 4.5-5.5 Hz band of quality and MAD. |
 | `RATE_CORE_QUANTILE`, `RATE_CORE_FACTOR` | engineering | Design: synthetic loss tests; the core lands on 2P when fewer than a quarter of the intervals are single periods. |
 | `JITTER_TOL_REL` | heuristic | Design: below 0.5 so the normal and one-missing timing classes cannot overlap. Also the lag-L regularity window of the multi-source test and the jerk normal band 0.75-1.25 P (features.md, Jerk). |
 | `MIN_RATE_INTERVALS`, `RATE_WINDOW_INTERVALS` | engineering | Design: synthetic rate-change, loss and fragment tests. |
@@ -184,12 +176,6 @@ in the code.
 | `UNIT_GRAVITY_REMOVED_VM_MAX` | heuristic | Design: gravity-removed data rest near 0 g. Does not fire on gravity-removed mg data. |
 | `PLATFORM_UNITS` | (fact) | [UNVERIFIED - NEEDS SOURCE CHECK]: current app source only ([evidence.md](evidence.md), Units); used to confirm, never to set. |
 
-**Grid**
-
-| Constant | Class | Basis |
-|---|---|---|
-| `AA_PASS_HZ`, `AA_ATTEN_DB` | engineering | Design (A1): measured response in [evidence.md](evidence.md). |
-
 **Conventions and derived values (not provisional).** Recorded in every
 report like the thresholds above (all but `G_STANDARD`), but not tuned:
 changing one is a correction, not a calibration.
@@ -197,9 +183,7 @@ changing one is a correction, not a calibration.
 | Name | Class | Basis |
 |---|---|---|
 | `G_STANDARD` | physical | 9.80665 m/s² per g, exact by definition. |
-| `SLOT_MS` | physical | The canonical 5 Hz grid (200 ms). |
-| `AA_STOP_HZ` | physical | Derived: the grid's Nyquist rate, `1000 / SLOT_MS / 2`. |
-| `SLOT_PATH_MIN_HZ`, `SLOT_PATH_MAX_HZ` | heuristic, derived | The 5 Hz bin's snap window, `5 x (1 ∓ RATE_TOL_REL)` (A2, A3): at <= 6 Hz an anti-alias filter protects nothing in 0-2 Hz; slower sources would be mostly interpolated. |
+| `SLOT_MS` | convention | The 200 ms bin of the occupancy diagnostic (quality.md 5). |
 | `MS_MAX_LAG` | tolerance | Fixed by the `acc_runs` schema (`reg_lag1` .. `reg_lag4`); another value needs a schema version. |
 | `PLAUSIBLE_MIN_MS`, `PLAUSIBLE_MAX_MS` | tolerance | Sanity convention: 2010-2100 UTC. |
 | `TS_SECONDS_MEDIAN_MAX`, `TS_SUBMS_MEDIAN_MIN` | tolerance | Orders of magnitude of seconds, ms and µs since 1970; detection only, never rescaled. |
@@ -227,15 +211,12 @@ position, so the result does not depend on row order.
   counts zero members in `zero.n_conflicts_with_zero_member`. A conflict row
   is never an ambiguous zero.
 - `source_ambiguous` is a source reason, so the row ends the signal segment
-  (D3, `split_reason = source_boundary`): no interpolation, jerk pair or
-  filter crosses it, and its grid slot is missing. The value-timing tests and
+  (D3, `split_reason = source_boundary`): no jerk pair or supported time
+  crosses it. The value-timing tests and
   unit detection still see the mean of every member, so rate runs, the
   multi-source tests and units are as before.
-- The cost holds on a single-device record too: each isolated conflict
-  restarts both feature filters, so HPFVM loses another 14.6 s and dynamic
-  SMA another 6.0 s of settling (`filter_settling`, features.md "Filters").
-  Sporadic platform conflicts therefore show as `source_boundary` splits
-  and settling NA, not as a gap or another invalid reason.
+- Sporadic platform conflicts show as `source_boundary` splits, not as a gap or
+  another invalid reason.
 
 ## 2. Source checks (D4)
 
@@ -250,13 +231,12 @@ position, so the result does not depend on row order.
   |---|---|
   | Recorded observation | Yes: each is a delivered sensor value, stamped at delivery. |
   | Magnitude features (VM, ENMO, MAD over an epoch) | Values yes; epoch timing uncertain (acquisition precedes the stamp by at least (k - 1) P for a batch of k). |
-  | Resampling or filtering (the grid) | No: k acquisitions are compressed into <= 2 (k - 1) ms, then a delivery gap. |
-  | Jerk and other time-dependent features | No: the intervals are <= 2 ms (the jerk pair rule rejects them under both settings; features.md, Jerk). |
+    | Jerk and other time-dependent features | No: the intervals are <= 2 ms (the jerk pair rule rejects them under both settings; features.md, Jerk). |
 
   `exclude_batch = True` (default) marks them `batch_timing` and leaves them
-  out of the timing set (rate runs and the multi-source test), the signal
-  segments (a source boundary) and the grid. `exclude_batch = False` keeps
-  them in all three; use it only as a sensitivity run. Because
+  out of the timing set (rate runs and the multi-source test), and the
+  signal segments (a source boundary). `exclude_batch = False` keeps
+  them in both; use it only as a sensitivity run. Because
   `batch_timing` precedes the value reasons, an excluded batch row's own
   value faults do not show in `invalid_reason`: the report key
   `batch.n_ms_value_ok` counts the batch milliseconds whose values pass every
@@ -309,16 +289,15 @@ of 30 seeds each):
 
 | Mix | Flagged? | What the outputs show |
 |---|---|---|
-| Same rate, offset away from 0 and P/2 (tested at 0.1, 0.25 and 0.4 P, 5 and 50 Hz) | yes, `multi_source` | its time leaves the native denominator and canonical coverage; about 3 s of the first device after the second ends is also flagged (mechanism inferred) |
-| Same rate, offset near P/2 | no | one device at twice the rate: completeness about 1, the value review flag set, magnitude features mixed, native jerk inflated; the anti-alias grid averages the two devices' axes (two devices at 90 deg read grid VM about 0.71 g, ENMO 0) |
-| Same rate, same phase (timestamp SD ≤ 0.5 ms) | no | the shared milliseconds (about a third of native rows) are `source_ambiguous`, so `same_ms_conflict_share` is about 0.32-0.37 and the record splits into hundreds of `source_boundary` segments; completeness reads 0.92-1.02; canonical HPFVM and dynamic SMA are NA (`filter_settling`); the unshared rows of both devices stay valid, so native VM, ENMO, MAD-native and jerk still mix them |
+| Same rate, offset away from 0 and P/2 (tested at 0.1, 0.25 and 0.4 P, 5 and 50 Hz) | yes, `multi_source` | its time leaves the native denominator and occupancy; about 3 s of the first device after the second ends is also flagged (mechanism inferred) |
+| Same rate, offset near P/2 | no | one device at twice the rate: completeness about 1, the value review flag set, magnitude features mixed, native jerk inflated, native MAD unavailable at the doubled rate |
+| Same rate, same phase (timestamp SD ≤ 0.5 ms) | no | the shared milliseconds (about a third of native rows) are `source_ambiguous`, so `same_ms_conflict_share` is about 0.32-0.37 and the record splits into hundreds of `source_boundary` segments; completeness reads 0.92-1.02; supported pair time is low; the unshared rows of both devices stay valid, so native VM, ENMO, MAD-native and jerk still mix them |
 | Rate ratio 2 (5 + 10 Hz) | yes, except at the exact midpoint offset and under large jitter | as the first row; unflagged at the midpoint, completeness reads about 0.75 |
 | Rate ratio ≥ 4 (5 + 20 or 50 Hz) | no | the repeat is longer than `MS_MAX_LAG` = 4 (mechanism inferred): 5 + 20 Hz is one irregular run, 5 + 50 Hz one 50 Hz run with completeness about 1.1 |
 | A second device shorter than a rate run (a 5 s burst at 5 Hz, 60 s at 50 Hz) | no | its rows stay valid (at 50 Hz, shared milliseconds are left `source_ambiguous`); the absorbing run becomes `rate_unstable`, so the whole record leaves the rate-known measure |
 
 Consequences: completeness reads above 1, about 1 or NA depending on the
-mix, and is never clipped; canonical coverage counts mixed slots as
-supported; jerk pairs never touch a same-ms conflict row (section 1) but do
+mix, and is never clipped; occupancy counts bins of either device; jerk pairs never touch a same-ms conflict row (section 1) but do
 join interleaved rows; VM, ENMO, MAD, spectral features and any metabolic
 estimate built on them inherit the mixing. A value above 1 is a symptom,
 not a detector.
@@ -330,8 +309,8 @@ MAD-native and jerk can still mix two devices, and nothing identifies the
 devices. Completeness then reads about 1 (synthetic, timestamp SD 0.5 ms or
 less), so it is no sign. The visible signs are a high
 `same_ms_conflict_share` in the quality footer (quality.md), many
-`n_invalid_source_ambiguous` rows, dense `source_boundary` splits and NA
-canonical HPFVM and SMA (`filter_settling`). Read a high
+`n_invalid_source_ambiguous` rows, dense `source_boundary` splits and little
+supported pair time. Read a high
 `same_ms_conflict_share` as a likely second device on the same phase.
 
 ## 3. Rate runs
@@ -351,7 +330,7 @@ canonical HPFVM and SMA (`filter_settling`). Read a high
   `RATE_BINS_HZ` snaps to it (`binned`); otherwise its rate is the measured
   one (`off_bin`). An irregular run never gets a bin: `rate_bin_hz` is NaN
   and its nominal rate is its measured rate (B17). The nominal rate sets P,
-  the filter, `edge_ms`, the 1.5 P rule and the sample shortfall, so an
+  the 1.5 P rule and the sample shortfall, so an
   irregular run's rate error carries into all of them (section 7).
 - A moving window of `RATE_WINDOW_INTERVALS` labels rate changes; runs shorter
   than `MIN_RATE_RUN_MS` merge into a neighbour. Each boundary then moves,
@@ -394,7 +373,7 @@ canonical HPFVM and SMA (`filter_settling`). Read a high
   [evidence.md](evidence.md).
 - Known limit, aperiodic streams: a flat interval density has no single
   centred period, so the measured rate varies by draw, with no bin, and can
-  fall inside or outside the slot band ([evidence.md](evidence.md)).
+  fall inside or outside the 4.5-5.5 Hz band ([evidence.md](evidence.md)).
 - The `n_timing_*` counts in `acc_runs` (`normal`, `one_missing`, ...) are
   timing diagnostics with +-25 % windows; they count intervals, never samples
   (section 7).
@@ -473,11 +452,10 @@ decides which rows features use:
     is_feature_eligible = is_valid and not (is_ambiguous_zero and exclude_ambiguous_zero)
 
 It is computed once, in `preprocess`, and stored as `segment_id >= 0`:
-segments, the grid, the quality intervals and calibration blocks, and every
+segments, occupancy, the quality intervals and calibration blocks, and every
 feature read that one test. No feature has zero-specific code. The
 switch `exclude_ambiguous_zero` (default True) is the only setting; it enters
-`config_hash` and `run_id`. Excluded, a zero is a missing sample: bridged
-within `max_gap_ms` (gap-filled) or left missing, never zero acceleration or
+`config_hash` and `run_id`. Excluded, a zero is a missing sample, never zero acceleration or
 inactivity. An epoch whose rows are all excluded zeros has no feature value
 (NA, reason `ambiguous_zero_only`; features.md), never 0. Report
 counts: `native.n_valid` (zeros included), `native.n_feature_eligible`,
@@ -501,19 +479,11 @@ the rate run changes (`rate_change`), the resolved unit changes
 (`unit_change`, for example at UTC midnight) or a row excluded for its
 source lies between (`source_boundary`).
 An excluded stretch longer than `max_gap_ms` therefore gives `gap_gt_max`.
-Value-invalid rows and excluded ambiguous zeros alone are not boundaries:
-they are bridged. No interpolation, filter or native jerk pair crosses a
-segment boundary (jerk pairs: features.md, Jerk).
+Value-invalid rows and excluded ambiguous zeros alone are not boundaries: the
+segment goes on, and no value takes their place. No native jerk pair or
+supported time crosses a segment boundary (jerk pairs: features.md, Jerk).
 
-`grid_path` by nominal rate: `slot` for 4.5-5.5 Hz (`SLOT_PATH_MIN_HZ`,
-`SLOT_PATH_MAX_HZ`, the 5 Hz bin's `RATE_TOL_REL` window), `aa` above, `none`
-below or when the rate is unknown (A3). A segment with no grid rows
-states why in `grid_unavailable_reason`: `rate_unknown`,
-`rate_below_slot_band` or `empty_span` (a grid path whose span holds no
-slot). Its native rows are kept and counted in the report
-(`n_native_<reason>`). An unavailable grid is never inactivity or zero.
-
-## 7. Missing samples and grid provenance (B6)
+## 7. Missing samples (B6)
 
 Three quantities, named apart. Nothing else is a missing-sample count.
 
@@ -531,12 +501,10 @@ nothing lost is at most P + 2J and one around a lost sample at least
 2.5 ms at 5, 10, 25, 50 and 100 Hz) and finds every lost sample while
 J < P/4. Beyond that no per-interval threshold can separate jitter from loss,
 and the rule also labels timing. A sample delivered more than 0.5 P late, or
-a stall followed by catch-up, is labelled too: on the slot path such a
-sample loses its slot to the next one, leaving one gap-filled slot and one
-unassigned native sample while nothing is lost. These bounds hold at the
+a stall followed by catch-up, is labelled too. These bounds hold at the
 true period, which is the nominal one for a binned run. Uniform jitter
 beyond about +-0.23 P makes a run irregular, and its measured P differs
-slightly, so near J = P/4 a few intervals of about 1.5 P bridge with nothing
+slightly, so near J = P/4 a few intervals of about 1.5 P are labelled with nothing
 lost ([evidence.md](evidence.md), Missing-sample rule under jitter).
 
 **Sample shortfall.** The native missing count. Over a span of known nominal
@@ -570,91 +538,14 @@ under jitter).
 +-25 % windows of P (ties inclusive). They are timing diagnostics: they count
 intervals, never samples, and are never added into a missing count.
 
-**Grid provenance.** A filled slot at tau is `is_gap_filled` when its
-bracket of feature-eligible samples, `t_left <= tau <= t_right`, bridges a
-missing sample, on both paths and on filter edges. A slot on a native sample
-has a zero-width bracket and is never gap-filled; a bracket of exactly 1.5 P
-is not gap-filled. `is_observation_supported = is_valid and not
-is_gap_filled` is derived, not stored. On the anti-alias path a slot's value
-also draws on working samples up to `edge_ms` away: `filter_gap_weight` is
-the share of the filter's absolute tap weight on working samples strictly
-inside a bridged interval (the reflected extension mirrors them), from the
-same taps and blocks. No threshold applies to it (A6). With J <= P/4 its
-mean over slots is close to the gap-filled share, so the epoch gap-filled
-fraction also estimates the filter's mean exposure to bridged data; per slot
-it can differ (a slot near a long hole is not gap-filled but has a large
-weight).
-
-**Partition.** Over [a, b] ms the expected slot count is
-`floor(b / 200) - ceil(a / 200) + 1`. Each expected slot is in exactly one
-class: supported (`is_valid and not is_gap_filled`: a native sample or an
-interpolated value), gap-filled (`is_valid and is_gap_filled`), filter edge
-(`not is_valid`) or missing (expected minus rows; the reason is in the
-`acc_grid_5hz` derived provenance). The shares sum to 1 without a
-stored-row denominator.
-
-## 8. The 5 Hz grid (A1, A2)
-
-Slots are UTC multiples of 200 ms.
-
-**Slot path (4.5-5.5 Hz), no filter.** Each native sample goes, unchanged, to
-its nearest slot `k = floor((t + 100) / 200)`; a sample 100 ms after a slot
-belongs to the next one. When several samples share a slot the nearest wins,
-the earlier on a tie; the others are unassigned and counted
-(`n_native_unassigned`). A slot both neighbouring segments reach stays with
-the earlier segment. Empty slots between eligible samples of one segment are
-filled linearly (`interpolated`); segments never bridge more than
-`max_gap_ms`. The span runs from the slot of the first sample to the slot of
-the last.
-
-**Anti-alias path (above 5.5 Hz).** With `q = max(2, ceil(f / 5))` (f the
-nominal rate), raw samples are interpolated linearly onto a UTC-aligned
-working grid of `200 / q` ms, filtered with a Kaiser-window FIR (pass 2.0 Hz,
-stop 2.5 Hz, 60 dB design target; `AA_PASS_HZ`, `AA_STOP_HZ`, `AA_ATTEN_DB`)
-applied once with its delay removed, and every q-th point is kept. The FIR
-has n = 2m + 1 taps from Kaiser's length formula (75 at q = 2, 111 at q = 3,
-727 at q = 20), cut-off 2.25 Hz, beta = 0.1102 (A - 8.7) with A = 60 dB, and
-unit gain at 0 Hz. Segment ends are extended by odd reflection; the slots
-those extended samples reach are the invalid edge slots below. The span is
-`ceil(t_first / 200)` to `floor(t_last / 200)`: no extrapolation is performed (B7).
-Slots closer than `edge_ms` (the filter half-length, 3.6-3.7 s) to a segment
-end are invalid; their values are kept. Linear interpolation keeps working
-values within their bracketing samples (cubic would overshoot on batched
-timestamps). A slot that is not gap-filled can still draw on bridged working
-samples up to `edge_ms` away; `filter_gap_weight` measures this (section 7).
-Rows that are not feature-eligible never enter the working grid: it
-interpolates between eligible samples only. Measured response:
-[evidence.md](evidence.md).
-
-Off-bin rates are never upsampled: `5 q >= f` holds for the nominal rate
-f. A binned run's true rate can lie up to 10 % above its bin (for example
-10.87 Hz in the 10 Hz bin gets q = 2, a 10 Hz working grid); the content
-this folds lies above 4.5 Hz, in the stop band. Where the true rate is not
-the working rate, the linear interpolant's images also fold into the pass
-band (Limitations).
-
 ## Limitations
 
-- Content above 2.5 Hz survives native 5 Hz sampling (folded) but is removed on
-  the anti-alias path, so grid features differ by source rate for fast
-  movement. No filter can fix this.
-- Pass-band loss from linear working interpolation is large at 10 Hz and
-  small at >= 25 Hz. Timestamp jitter limits the stop band, and so do the
-  images of the linear interpolant whenever the true rate is not the working
-  rate 5q (off-bin rates, and binned runs off their bin): with clean stamps
-  the stop band is then about -20 to -35 dB ([evidence.md](evidence.md)).
-  The 60 dB is the FIR's design attenuation, which the taps meet from q = 3
-  (59.3 dB at q = 2); it is not the attenuation of the whole resampling pipeline, whose effective
-  response depends on the true rate and the timestamps, and so differs
-  between source rates. A finer working grid (future work) would reduce
-  the interpolation images.
+- Content above 2.5 Hz survives native 5 Hz sampling folded. Nothing in this
+  package removes or restores it.
 - The 1.5 P rule labels timing as missing once jitter exceeds P/4 (2.5 ms at
   100 Hz) and for samples more than 0.5 P late (section 7); the shortfall is
   the count to use. Jitter that makes a run irregular puts its measured-rate
   error into both (sections 3 and 7).
-- Nearest-slot assignment keeps values but moves each sample's time by up to
-  +-100 ms (`native_dt_ms`): a component's SD is kept, but at off-nominal
-  rates phase-locked and spectral features are smeared.
 - Jitter above +-P/2 is outside what the rate estimator handles. At 100 Hz
   with uniform +-10 ms, stamps 2 ms or less apart match the batch rule, so
   with `exclude_batch` a synthetic 60 s stream splits into 14-32 segments

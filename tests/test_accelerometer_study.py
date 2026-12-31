@@ -30,8 +30,6 @@ import yaml
 from cortex2_engine.accelerometer import (
     acc_intensity_features,
     acc_missingness,
-    feature_tables,
-    grid_5hz,
     inactive_duration,
     intensity_feature_names,
     preprocess,
@@ -192,10 +190,9 @@ def direct(frame, window):
     if "unit" not in raw:
         raw = raw.assign(unit="unknown")
     pre = preprocess(raw, window=window)
-    grid = grid_5hz(pre.native, pre.segments)
-    q = quality_tables(pre, grid, epoch_ms=10_000)
+    q = quality_tables(pre, epoch_ms=10_000)
     names = intensity_feature_names(pre)
-    features = acc_intensity_features(pre, grid, q.report).epochs
+    features = acc_intensity_features(pre, q.report).epochs
     return raw, pre, q.epochs, acc_missingness(q.epochs), names, features
 
 
@@ -248,9 +245,9 @@ def test_runner_equals_direct_calls_for_every_measure(tmp_path):
     for column in q.columns:
         assert np.array_equal(quality[column].to_numpy(), q[column].to_numpy()), column
     assert list(quality["state"].astype(str)) == list(miss["state"].astype(str))
-    for column in ("n_expected", "n_supported", "n_gap_filled", "n_missing"):
+    for column in ("n_slots_empty",):
         assert np.array_equal(quality[column], miss[column])
-    assert same(quality["coverage"], miss["coverage"])
+    assert same(quality["slot_occupancy"], miss["slot_occupancy"])
     assert np.array_equal(quality["empty_onset"], miss["empty_onset"])
     epochs = result.tables["features_epoch"]
     for name in ALL[1:]:
@@ -293,7 +290,7 @@ def test_equivalent_g_and_m_s2_recordings_agree(tmp_path):
     # Static gravity: about 1 g and almost no ENMO. Movement: more of both.
     vm = measure(out["g"], "vector_magnitude_native_5hz")
     enmo = measure(out["g"], "enmo_native_5hz")
-    mad = measure(out["g"], "mad_uniform_5hz")
+    mad = measure(out["g"], "mad_native_5hz")
     still, moving = slice(10, 170), slice(200, 360)
     assert np.all(np.abs(vm[still] - 1) < 0.01)
     assert np.all(enmo[still] < 5) and np.all(enmo[moving] > 20)
@@ -326,8 +323,8 @@ def test_one_missing_x_keeps_299_of_300_slots(tmp_path):
     assert tables["integrity"]["rows_delivered"].iloc[0] == 300
     assert tables["sampling"]["n_invalid_non_finite"].iloc[0] == 1
     study = tables["quality_study"].iloc[0]
-    assert (study["n_grid_supported"], study["n_grid_expected"]) == (299, 300)
-    assert study["slot_coverage"] == 299 / 300  # pooled first, divided once
+    assert (study["n_slots_occupied"], study["n_slots_expected"]) == (299, 300)
+    assert study["slot_occupancy"] == 299 / 300  # pooled first, divided once
     assert study["n_native_invalid"] == 1 and study["n_native_valid"] == 299
     assert study["observation_state"] == "observed"
 
@@ -371,7 +368,8 @@ def test_duplicates_and_short_intervals_keep_three_jerks_apart(tmp_path):
 
 
 def irregular():
-    frame = rows(T0 + 5 * 60_000, 3000, jitter=15, seed=3)
+    # 100 ms into the 200 ms bins, so jitter does not cross a bin edge.
+    frame = rows(T0 + 5 * 60_000 + 100, 3000, jitter=15, seed=3)
     keep = np.ones(len(frame), bool)
     keep[2000:2040] = False  # 8 s gap
     keep[6000:9000] = False  # 10 min gap
@@ -380,7 +378,8 @@ def irregular():
 
 
 def test_split_and_unsplit_input_agree(tmp_path):
-    frame = irregular()
+    # The device id, not the timing, makes the three files one recording.
+    frame = irregular().assign(device_id="phone")
     whole = one(tmp_path / "a", {"acc_U1_1.csv": frame}, T0, T0 + HOUR)
     cuts = [0, 1234, 7001, len(frame)]
     parts = {
@@ -407,7 +406,7 @@ def test_split_and_unsplit_input_agree(tmp_path):
 
 
 def test_overlapping_files_are_audited_before_any_sort(tmp_path):
-    frame = irregular()
+    frame = irregular().assign(device_id="phone")
     files = {
         "acc_U1_1.csv": frame.iloc[4000:],  # the later part is exported first
         "acc_U1_2.csv": frame.iloc[:5000],  # 1000 rows replayed
@@ -439,7 +438,7 @@ def test_devices_are_never_mixed(tmp_path):
             got = mixed.tables[name]
             got = got[got["device_id"] == device].reset_index(drop=True)
             want = alone.tables[name]
-            column = "value" if name == "features_epoch" else "n_supported"
+            column = "value" if name == "features_epoch" else "n_slots_occupied"
             assert same(got[column], want[column]), (device, name)
     # Without the column the device is unknown, and says so.
     plain = one(
@@ -499,12 +498,12 @@ def test_missing_input_is_not_an_empty_window(tmp_path, files, state):
     assert result.status["source_state"] == state
     assert len(result.tables["quality_epoch"]) == 0
     hour = result.tables["quality_hour"].iloc[0]
-    assert hour["observation_state"] == state and pd.isna(hour["n_grid_expected"])
-    assert np.isnan(hour["slot_coverage"])
+    assert hour["observation_state"] == state and pd.isna(hour["n_slots_expected"])
+    assert np.isnan(hour["slot_occupancy"])
     feature = result.tables["features_hour"]
     assert feature["value"].isna().all() and set(feature["reason"]) == {state}
     eligible = result.tables["eligibility_hour"]
-    assert eligible["n_epochs_eligible"].isna().all()  # unknown, not zero
+    assert eligible["n_epochs_passed"].isna().all()  # unknown, not zero
 
 
 def test_known_empty_episode_gives_valid_zeros(tmp_path):
@@ -516,10 +515,10 @@ def test_known_empty_episode_gives_valid_zeros(tmp_path):
     assert len(quality) == 360 and set(quality["state"]) == {"no_samples"}
     hour = result.tables["quality_hour"].iloc[0]
     assert hour["observation_state"] == "no_observation"
-    assert hour["n_grid_supported"] == 0 and hour["slot_coverage"] == 0.0
+    assert hour["n_slots_occupied"] == 0 and hour["slot_occupancy"] == 0.0
     assert hour["n_state_no_samples"] == 360
     eligible = result.tables["eligibility_hour"]
-    assert (eligible["n_epochs_eligible"] == 0).all()
+    assert (eligible["n_epochs_passed"] == 0).all()
     assert (eligible["epoch_coverage"] == 0).all() and eligible["value"].isna().all()
     assert set(result.tables["features_hour"]["reason"]) == {"no_available_epoch"}
 
@@ -548,10 +547,10 @@ def test_seven_states_and_onsets_pool_without_loss(tmp_path):
     assert hours["n_empty_onsets"].sum() == quality["empty_onset"].sum() > 0
     study = result.tables["quality_study"].iloc[0]
     assert (
-        study["slot_coverage"]
-        == quality["n_supported"].sum() / quality["n_expected"].sum()
+        study["slot_occupancy"]
+        == quality["n_slots_occupied"].sum() / quality["n_slots_expected"].sum()
     )
-    assert study["n_grid_missing"] == quality["n_missing"].sum()
+    assert study["n_slots_empty"] == quality["n_slots_empty"].sum()
 
 
 # 4. Clock, windows and screen --------------------------------------------------
@@ -635,6 +634,16 @@ def test_supplied_windows_are_clipped_not_rounded_and_never_prorated(tmp_path):
         T0 + HOUR,
         prof,
         supplied_windows=supplied,
+        # Windows without an episode_id need every episode of the study.
+        all_episodes=pd.DataFrame(
+            {
+                "episode_id": ["E1", "E2"],
+                "participant_id": ["P1", "P2"],
+                "source_participant_id": ["U1", "U2"],
+                "start_ms": T0,
+                "end_ms": T0 + HOUR,
+            }
+        ),
     )
     quality = result.tables["quality_window"].set_index("window_id")
     assert list(quality.index) == ["odd", "before", "tiny"]  # P2's window is not P1's
@@ -755,24 +764,30 @@ def test_single_measure_request_agrees_with_combined_call(tmp_path):
             pd.testing.assert_frame_equal(
                 a, plain(single.tables[table], by), check_exact=True
             )
+        mad = name == "mad_native_5hz"
+        own = "mad_candidate_v1" if mad else "per_feature_v2"
         a = combined.tables["eligibility_epoch"]
-        a = a[(a["profile"] == "per_feature_v1") & (a["target"] == name)]
+        a = a[(a["profile"] == own) & (a["target"] == name)]
         b = single.tables["eligibility_epoch"]
-        assert set(b["profile"]) == {"per_feature_v1"}  # no common mask from a subset
-        assert np.array_equal(a["is_eligible"].to_numpy(), b["is_eligible"].to_numpy())
-        assert single.status["eligibility_skipped"] == ["four_measure_common_v1"]
+        assert set(b["profile"]) == {own}  # no common mask from a subset
+        for column in ("rule_result", "is_computable", "is_eligible", "reason"):
+            assert list(a[column].astype(str)) == list(b[column].astype(str))
+        assert set(single.status["eligibility_skipped"]) == {
+            "three_measure_common_v1",
+            "four_measure_common_candidate_v2",
+        }
     # A measure's rows equal the package's all-feature call, whatever was asked.
     _, _, _, _, names, features = direct(files["acc_U1_1.csv"], (T0, T0 + HOUR))
-    part = features[features["feature"] == names["mad_uniform_5hz"]]
+    part = features[features["feature"] == names["mad_native_5hz"]]
     got = single.tables["features_epoch"]
     assert list(got["reason"].astype(object).fillna("")) == list(
         part["reason"].astype(object).fillna("")
     )
-    assert "no_grid_rows" in set(part["reason"].dropna())
+    assert "no_rows" in set(part["reason"].dropna())
     # Quality and missingness on their own: no measure is needed for them.
     assert same(
-        combined.tables["quality_epoch"]["coverage"],
-        single.tables["quality_epoch"]["coverage"],
+        combined.tables["quality_epoch"]["slot_occupancy"],
+        single.tables["quality_epoch"]["slot_occupancy"],
     )
 
 
@@ -782,11 +797,11 @@ def test_stored_measures_are_reused_and_a_new_one_rereads(tmp_path):
     store = AccProductStore(tmp_path / "store")
     first = run_episode(reader, "E1", profile(), store)
     assert first.status["raw_read"] and first.status["raw_read_reason"] == "first_run"
-    again = run_episode(reader, "E1", profile(), store, measures="mad_uniform_5hz")
+    again = run_episode(reader, "E1", profile(), store, measures="mad_native_5hz")
     assert not again.status["raw_read"] and again.status["stage_features"] == "reused"
     assert reader.adapter.n_files_opened == 1
     more = run_episode(
-        reader, "E1", profile(), store, measures=["mad_uniform_5hz", "jerk_native_5hz"]
+        reader, "E1", profile(), store, measures=["mad_native_5hz", "jerk_native_5hz"]
     )
     assert more.status["raw_read_reason"] == "measure_not_stored"
     assert more.status["stage_quality"] == "reused"
@@ -794,8 +809,8 @@ def test_stored_measures_are_reused_and_a_new_one_rereads(tmp_path):
     assert more.run_id == first.run_id
     a = first.tables["features_epoch"]
     assert same(
-        measure(a, "mad_uniform_5hz"),
-        measure(more.tables["features_epoch"], "mad_uniform_5hz"),
+        measure(a, "mad_native_5hz"),
+        measure(more.tables["features_epoch"], "mad_native_5hz"),
     )
 
 
@@ -813,7 +828,8 @@ def test_eligibility_change_reuses_saved_quality_without_raw(tmp_path):
             "strict": {
                 "kind": "common",
                 "measures": FOUR,
-                "min_slot_coverage": 1.0,
+                "rule_status": "candidate",
+                "min_occupied_slots": {"mad_native_5hz": 50},
                 "min_n_used": {"original_jerk": 50},
                 "min_window_epoch_coverage": 0.5,
             }
@@ -838,45 +854,60 @@ def test_eligibility_change_reuses_saved_quality_without_raw(tmp_path):
         first.tables["features_hour"], second.tables["features_hour"]
     )
     loose = first.tables["eligibility_epoch"]
-    loose = loose[loose["profile"] == "four_measure_common_v1"]["is_eligible"].sum()
-    tight = second.tables["eligibility_epoch"]["is_eligible"].sum()
+    loose = loose[loose["profile"] == "four_measure_common_candidate_v2"]
+    loose = (loose["rule_result"] == "passed").sum()
+    tight = (second.tables["eligibility_epoch"]["rule_result"] == "passed").sum()
     assert 0 < tight < loose
     hour = second.tables["eligibility_hour"]
-    assert set(hour["reason"]) <= {"eligible", "insufficient_epoch_coverage"}
-    assert hour["is_eligible"].notna().all()
+    assert set(hour["reason"]) <= {"rule_passed", "insufficient_epoch_coverage"}
+    assert set(hour["rule_result"]) <= {"passed", "failed"}
+    assert hour["is_eligible"].isna().all()  # a candidate decides nothing
     # A measure that was never stored cannot come from summaries.
     with pytest.raises(RawReadNotAllowed):
-        run_episode(closed, "E1", strict, store, measures=["hpfvm_uniform_5hz"])
+        run_episode(closed, "E1", strict, store, measures=["jerk_native_5hz"])
 
 
-def test_eligibility_never_changes_a_value_or_a_count(tmp_path):
+def test_rules_never_change_a_value_or_a_count(tmp_path):
     result = one(tmp_path, {"acc_U1_1.csv": irregular()}, T0, T0 + HOUR)
     quality = result.tables["quality_epoch"]
     epochs = result.tables["features_epoch"]
     mask = result.tables["eligibility_epoch"]
+    passed = {}
     for name in FOUR:
-        ok = mask[(mask["profile"] == "per_feature_v1") & (mask["target"] == name)]
-        ok = ok["is_eligible"].to_numpy()
+        own = "mad_candidate_v1" if name == "mad_native_5hz" else "per_feature_v2"
+        part = mask[(mask["profile"] == own) & (mask["target"] == name)]
         value = measure(epochs, name)
-        assert not np.isnan(value[ok]).any()
+        ok = (part["rule_result"] == "passed").to_numpy()
+        assert not np.isnan(value[ok]).any() and ok.any()
+        assert np.array_equal(part["is_computable"], ~np.isnan(value))
+        missing = (part["rule_result"] == "unavailable").to_numpy()
+        assert np.array_equal(missing, np.isnan(value)) and missing.any()
         full = (quality["window_ms"] == 10_000) & (quality["ms_run_binned"] == 10_000)
         want = full.to_numpy() & ~np.isnan(value) & ~quality["other_rate"].to_numpy()
-        if name == "mad_uniform_5hz":
-            want &= quality["coverage"].to_numpy() >= 0.9
+        want &= measure(epochs, name, "n_used") >= 45
+        if own == "mad_candidate_v1":
+            want &= quality["n_slots_occupied"].to_numpy() >= 45
+            assert set(part["rule_status"]) == {"candidate"}
+            assert part["is_eligible"].isna().all()  # it decides nothing
+            # MAD exists in epochs its candidate rule fails.
+            assert (~np.isnan(value) & ~ok).any()
         else:
-            want &= measure(epochs, name, "n_used") >= 45
+            assert set(part["rule_status"]) == {"study_rule"}
+            assert np.array_equal(part["is_eligible"].to_numpy(dtype=bool), ok)
         assert np.array_equal(ok, want), name
-    common = mask[mask["profile"] == "four_measure_common_v1"]["is_eligible"].to_numpy()
-    each = [
-        mask[(mask["profile"] == "per_feature_v1") & (mask["target"] == n)][
-            "is_eligible"
-        ].to_numpy()
-        for n in FOUR
-    ]
-    assert np.array_equal(common, np.logical_and.reduce(each))
-    # No window rule is set: eligibility of a window is missing, not False.
+        passed[name] = ok
+    for rule, names in (
+        ("three_measure_common_v1", FOUR[:3]),
+        ("four_measure_common_candidate_v2", FOUR),
+    ):
+        common = mask[mask["profile"] == rule]
+        got = (common["rule_result"] == "passed").to_numpy()
+        assert np.array_equal(got, np.logical_and.reduce([passed[n] for n in names]))
+        assert common["is_eligible"].isna().all() == rule.startswith("four")
+    # No window rule is set: a window is unassessed, not False.
     hour = result.tables["eligibility_hour"]
     assert hour["is_eligible"].isna().all() and set(hour["reason"]) == {"no_rule"}
+    assert set(hour["rule_result"]) == {"unassessed"}
 
 
 def test_failed_optional_stream_leaves_the_four_measures_unchanged(tmp_path):
@@ -929,11 +960,11 @@ def test_failed_optional_stream_leaves_the_four_measures_unchanged(tmp_path):
 
 
 def restated_study(frames):
-    """The study's per-UTC-day policy and masks, restated from its scripts."""
+    """The study's per-UTC-day policy, restated from its scripts."""
     raw_all = pd.concat(frames, ignore_index=True).rename(
         columns={"timestamp": "timestamp_ms"}
     )
-    keys, out = list(HISTORICAL_FIELDS), []
+    out = []
     for _, raw in raw_all.groupby(raw_all["timestamp_ms"] // 86400000, sort=True):
         raw = raw.drop_duplicates().sort_values(
             "timestamp_ms", kind="stable", ignore_index=True
@@ -947,11 +978,10 @@ def restated_study(frames):
                 continue
             r = r.reset_index(drop=True)
             pre = preprocess(r)
-            grid = grid_5hz(pre.native, pre.segments)
-            q = quality_tables(pre, grid, epoch_ms=10000)
+            q = quality_tables(pre, epoch_ms=10000)
             e = acc_missingness(q.epochs)
             names = intensity_feature_names(pre)
-            f = acc_intensity_features(pre, grid, q.report).epochs
+            f = acc_intensity_features(pre, q.report).epochs
             for column, name in HISTORICAL_FIELDS.items():
                 if column == "original":
                     e[column], _, _ = study_replay(
@@ -960,61 +990,43 @@ def restated_study(frames):
                     continue
                 part = f[f.feature == names[name]]
                 e[column] = part.value.to_numpy()
-                e[column + "_ms"] = part.pair_ms.to_numpy(dtype=float, na_value=np.nan)
-                e[column + "_n"] = part.n_used.to_numpy()
-            ms = q.epochs.filter(regex="^ms_(run_|gap_|multi_source)").sum(axis=1)
-            e["eligible"] = (
-                (ms == 10000)
-                & (q.epochs.ms_run_binned == 10000)
-                & e[keys].notna().all(axis=1)
-                & (e.coverage >= 0.9)
-                & (e.jerk_ms >= 9000)
-                & (e.sma_n >= 45)
-                & (e.hpfvm_n >= 45)
-            )
-            e["strict"] = (
-                e.eligible
-                & (e.coverage >= 1)
-                & (e.jerk_ms >= 10000)
-                & (e.sma_n >= 50)
-                & (e.hpfvm_n >= 50)
-            )
             out.append(e)
     return pd.concat(out, ignore_index=True)
 
 
 def test_historical_profile_repeats_the_study_policy(tmp_path):
-    day1 = rows(T0 + 22 * HOUR, 3 * 3600, seed=10, jitter=10)  # crosses midnight UTC
-    day2 = rows(T0 + DAY + 6 * HOUR, 1800, seed=11)
+    day1 = rows(T0 + 23 * HOUR, 3 * 3600, seed=10, jitter=10)  # crosses midnight UTC
+    day2 = rows(T0 + 2 * DAY + 6 * HOUR, 1800, seed=11)
     lone = pd.DataFrame(
-        {"timestamp": [T0 + 2 * DAY + HOUR], "x": [0.0], "y": [0.0], "z": [1.0]}
+        {"timestamp": [T0 + 3 * DAY + HOUR], "x": [0.0], "y": [0.0], "z": [1.0]}
     )
     files = [pd.concat([day1, day1.iloc[-500:]]), day2, lone]
     section = load_profile(
-        REPO / "configs/accelerometer/digital_clinic_historical_v1.yaml"
+        REPO / "configs/accelerometer/digital_clinic_historical_v2.yaml"
     )
     section["time"].update(timezone="UTC", resolutions=["day"])
     prof = AccStudyProfile.model_validate(section)
     named = {f"acc_U1_{i + 1}.csv": f for i, f in enumerate(files)}
-    result = one(tmp_path, named, T0, T0 + 3 * DAY, prof)
+    result = one(tmp_path, named, T0, T0 + 4 * DAY, prof)
     want = restated_study(files)
     quality, epochs = result.tables["quality_epoch"], result.tables["features_epoch"]
+    # Files on other UTC days, without a device id: each is its own source. The
+    # study's blocks end at midnight UTC, so no value depends on it here.
+    audit = result.tables["sampling"]
+    assert list(audit["device_state"]) == ["unknown_isolated"] * 3
     assert np.array_equal(quality["epoch_start_ms"], want["epoch_start_ms"])
     assert list(quality["state"].astype(str)) == list(want["state"].astype(str))
     for column, name in HISTORICAL_FIELDS.items():
         assert same(measure(epochs, name), want[column]), column  # max abs difference 0
-    mask = result.tables["eligibility_epoch"]
-    for rule, column in (
-        ("digital_clinic_all12_v1", "eligible"),
-        ("digital_clinic_all12_strict_v1", "strict"),
-    ):
-        got = mask[mask["profile"] == rule]["is_eligible"].to_numpy()
-        assert np.array_equal(got, want[column].to_numpy()) and got.any()
-    audit = result.tables["sampling"].iloc[0]
+    # The study's masks needed retired fields: this profile sets no mask.
+    assert len(result.tables["eligibility_epoch"]) == 0
+    audit = audit.sum(numeric_only=True)
     assert audit["n_rows_exact_replay_dropped"] == 500
     assert audit["n_rows_isolated_skipped"] == 1 and audit["n_blocks_skipped"] == 1
-    # Blocks: UTC day 0, UTC day 1 (both recordings), and the skipped lone row.
-    assert audit["n_blocks"] == 3 and audit["units_resolved"] == "g"
+    # Blocks: UTC days 0 and 1, day 2, and the skipped lone row.
+    assert audit["n_blocks"] == 4
+    units = result.tables["sampling"]["units_resolved"].astype(str)
+    assert list(units)[:2] == ["g", "g"]
     blocks = result.tables["blocks"]
     assert set(blocks["window_source"].dropna()) == {"inferred"}
     # The lone row's day was never processed, and its window says so.
@@ -1144,8 +1156,10 @@ def write_study(root, files, section, *, windows, screen=None, timezone="UTC"):
 def test_study_command_publishes_checked_tables_without_raw_data(tmp_path):
     start = ny("2025-03-08 04:00")
     files = {
-        "acc_U100_1.csv": rows(start + HOUR, 1800, seed=14),
-        "acc_U100_2.csv": rows(start + 30 * HOUR, 1800, seed=15),
+        "acc_U100_1.csv": rows(start + HOUR, 1800, seed=14).assign(device_id="phone"),
+        "acc_U100_2.csv": rows(start + 30 * HOUR, 1800, seed=15).assign(
+            device_id="phone"
+        ),
         "acc_U999_1.csv": rows(start, 60, seed=16),  # not in the study: never scanned
     }
     screen = {
@@ -1159,7 +1173,7 @@ def test_study_command_publishes_checked_tables_without_raw_data(tmp_path):
     config = write_study(
         tmp_path,
         files,
-        str(REPO / "configs/accelerometer/four_measure_v1.yaml"),
+        str(REPO / "configs/accelerometer/four_measure_v2.yaml"),
         windows=[
             ("P1", "U100", "2025-03-08", "2025-03-09"),
             ("P2", "U200", "2025-03-08", "2025-03-08"),
@@ -1168,7 +1182,7 @@ def test_study_command_publishes_checked_tables_without_raw_data(tmp_path):
         timezone="America/New_York",
     )
     assert main(["--config", str(config)]) == 0
-    root = tmp_path / "out" / "accelerometer" / "four_measure"
+    root = tmp_path / "out" / "accelerometer_observed" / "four_measure"
     status, footer = read_study_table(root / "tables" / "status.parquet")
     assert footer["table"] == "acc_study_status" and footer["stage"] == "study"
     assert list(status["source_state"]) == ["observed", "no_source_file"]
@@ -1192,8 +1206,8 @@ def test_study_command_publishes_checked_tables_without_raw_data(tmp_path):
         assert footer["table"] in list_study_schemas(), path
         assert footer["schema_version"] == study_schema(footer["table"])["version"]
         assert not raw_names & set(schema.names), path
-    epochs = read_epoch_table(root, "features_epoch", member="mad_uniform_5hz")
-    assert set(epochs["measure_id"]) == {"mad_uniform_5hz"} and len(epochs) > 0
+    epochs = read_epoch_table(root, "features_epoch", member="mad_native_5hz")
+    assert set(epochs["measure_id"]) == {"mad_native_5hz"} and len(epochs) > 0
     assert (epochs["epoch_start_ms"] % 10_000 == 0).all()
     # Nothing that names a person or a path in the run summary or stage records.
     text = (root / "run.json").read_text() + "".join(
@@ -1268,14 +1282,14 @@ def test_four_reporting_measures_and_their_units():
         ("original_jerk", "Original Jerk", "g/s"),
         ("vector_magnitude_native_5hz", "Vector Magnitude", "g"),
         ("enmo_native_5hz", "ENMO", "mg"),
-        ("mad_uniform_5hz", "MAD", "mg"),
+        ("mad_native_5hz", "MAD", "mg"),
     ]
     assert AccStudyProfile().requested_measures() == tuple(
         m for m in MEASURES if m in FOUR
     )
     with pytest.raises(ValueError, match="Unknown measures"):
         AccStudyProfile().requested_measures(["mad"])
-    for name in ("four_measure_v1", "digital_clinic_historical_v1"):
+    for name in ("four_measure_v2", "digital_clinic_historical_v2"):
         AccStudyProfile.model_validate(
             load_profile(REPO / f"configs/accelerometer/{name}.yaml")
         )
@@ -1284,8 +1298,7 @@ def test_four_reporting_measures_and_their_units():
 def test_public_package_functions_keep_their_defaults():
     features = inspect.signature(acc_intensity_features).parameters
     assert features["features"].default is None
-    assert features["include_gap_filled"].default is False
-    assert "pre" in inspect.signature(feature_tables).parameters
+    assert "include_gap_filled" not in features and "grid" not in features
     inactive = inspect.signature(inactive_duration).parameters
     assert inactive["day_boundary_local"].default == "04:00"
     assert inactive["threshold_g_s"].default == 0.5
@@ -1364,7 +1377,12 @@ def reconfigure(config, **section):
 
 
 STRICT = {
-    "strict": {"kind": "common", "measures": FOUR, "min_slot_coverage": 1.0},
+    "strict": {
+        "kind": "common",
+        "measures": FOUR,
+        "rule_status": "candidate",
+        "min_occupied_slots": {"mad_native_5hz": 50},
+    },
 }
 
 
@@ -1449,7 +1467,7 @@ def test_eligibility_only_opens_no_source_file(tmp_path, case, error, workers):
     if case == "changed_rule":
         reconfigure(config, eligibility=STRICT)
     if case == "new_measure":
-        measures = [*FOUR, "hpfvm_uniform_5hz"]
+        measures = [*FOUR, "jerk_native_5hz"]
     sources = [p for p in (tmp_path / "raw").rglob("*.csv")]
     for path in sources:
         path.chmod(0)  # Any open, in any process, now fails loudly.
@@ -1537,7 +1555,7 @@ def test_no_unfinished_or_partial_run_replaces_the_study(tmp_path, monkeypatch):
         ids[0]
     }
     unchanged(root, before)
-    mad = run_accelerometer_study(config, measures="mad_uniform_5hz")
+    mad = run_accelerometer_study(config, measures="mad_native_5hz")
     assert not mad["published"] and mad["stages"]["features"] == {"reused": 2}
     unchanged(root, before)
 
@@ -1595,7 +1613,7 @@ def test_no_unfinished_or_partial_run_replaces_the_study(tmp_path, monkeypatch):
 
 def test_tables_of_the_earlier_layout_are_set_aside(tmp_path):
     config = two_person_study(tmp_path)
-    root = tmp_path / "out" / "accelerometer" / "four_measure"
+    root = tmp_path / "out" / "accelerometer_observed" / "four_measure"
     (root / "tables").mkdir(parents=True)
     (root / "tables" / "status.parquet").write_bytes(b"earlier")
     (root / "run.json").write_text("earlier")
@@ -1667,7 +1685,7 @@ def test_a_saved_table_with_foreign_rows_is_not_reused(tmp_path):
     first = run_episode(reader, "X", profile(), store)
     for stage, table, column in (
         ("quality", "quality_epoch", "participant_id"),
-        ("features.mad_uniform_5hz", "features_epoch", "device_id"),
+        ("features.mad_native_5hz", "features_epoch", "device_id"),
         ("windows.quality", "quality_hour", "study_id"),
     ):
         # A complete, correctly hashed entry whose rows name someone else.
@@ -1725,6 +1743,7 @@ def write_exports(root, sources):
 @pytest.mark.parametrize("policy", ["episode", "historical_utc_day"])
 def test_current_export_precedes_the_older_one(tmp_path, policy):
     current = rows(T0, 1200, seed=29)  # long enough to infer the unit
+    current["device_id"] = "phone"  # both exports are of this device
     current[["x", "y"]] *= 0.05  # nearly still, so a conflict shows in the jerk
     older = current.iloc[2000:4000].copy()
     older.loc[older.index[20:23], "x"] += 0.4  # conflicts at three timestamps
@@ -1758,7 +1777,7 @@ def test_current_export_precedes_the_older_one(tmp_path, policy):
         reader = EpisodeReader(adapter, episodes)
         found = (
             read_episode_rows(reader, "E1", chunk_rows=chunk_rows, by_utc_day=False)
-            .partitions["unknown"]
+            .partitions["phone"]
             .take(0)
         )
         return run_episode(reader, "E1", prof, tmp_path / store), found
@@ -1791,7 +1810,8 @@ def test_current_export_precedes_the_older_one(tmp_path, policy):
 
 
 def test_study_file_lists_ordered_export_folders(tmp_path):
-    current = rows(T0 + HOUR, 600, seed=23)
+    # A device id establishes that both exports are of one device.
+    current = rows(T0 + HOUR, 600, seed=23).assign(device_id="phone")
     older = current.iloc[1000:2000].copy()
     older["x"] += 0.3
     config = write_study(
@@ -1915,11 +1935,11 @@ def test_source_evidence_is_never_older_than_the_inventory(tmp_path):
                 table, fresh.tables[name], check_exact=True, obj=f"{step} {name}"
             )
         hour = cached.tables["quality_hour"].iloc[0]
-        eligible = cached.tables["eligibility_hour"]["n_epochs_eligible"]
+        eligible = cached.tables["eligibility_hour"]["n_epochs_passed"]
         if state[step] == "no_observation_in_episode":  # known: a true zero
-            assert hour["n_grid_supported"] == 0 and (eligible == 0).all()
+            assert hour["n_slots_occupied"] == 0 and (eligible == 0).all()
         elif state[step] != "observed":  # unknown: missing
-            assert pd.isna(hour["n_grid_supported"]) and eligible.isna().all()
+            assert pd.isna(hour["n_slots_occupied"]) and eligible.isna().all()
         if previous in ("rows", "rows_more", "rows_bad") and state[step] == "observed":
             # Another empty or unreadable file changes no signal stage.
             assert not cached.status["raw_read"]
@@ -1947,7 +1967,7 @@ def test_a_block_that_cannot_fit_is_refused_before_it_is_expanded(
     reader = reader_for(tmp_path, files, [("E1", "P1", "U1", T0, T0 + 2 * HOUR)])
     prof = profile(signal={"block_policy": policy})
     calls = []
-    for name in ("block_frame", "preprocess", "grid_5hz", "_duplicate_counts"):
+    for name in ("block_frame", "preprocess", "_duplicate_counts"):
         monkeypatch.setattr(
             blocks_module, name, lambda *a, n=name, **k: calls.append(n)
         )
@@ -2452,7 +2472,7 @@ def test_a_passing_overrun_fails_the_attempt(
     tmp_path, monkeypatch, where, workers, prior
 ):
     config = two_person_study(tmp_path, computation={"workers": workers})
-    root = tmp_path / "out" / "accelerometer" / "four_measure"
+    root = tmp_path / "out" / "accelerometer_observed" / "four_measure"
     if prior:
         run_accelerometer_study(config)
         before = published(root)

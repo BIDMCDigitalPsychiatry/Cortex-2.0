@@ -17,12 +17,13 @@ SCHEMA_NAMES = {
     "device_usage",
     "nearby_device",}
 
+SCHEMA_NAMES |= {"ambient_light"}
+
 
 # Derived accelerometer tables (cortex2_engine.accelerometer), in their own
 # block so the stream list above can change without touching it.
 SCHEMA_NAMES |= {
     "acc_native",
-    "acc_grid_5hz",
     "acc_runs",
     "acc_segments",
     "acc_quality_epoch",

@@ -154,9 +154,7 @@ def test_config_hash():
     assert config_hash(a) != config_hash({**a, "b": 2})
 
 
-@pytest.mark.parametrize(
-    "name", ["acc_native", "acc_grid_5hz", "acc_runs", "acc_segments"]
-)
+@pytest.mark.parametrize("name", ["acc_native", "acc_runs", "acc_segments"])
 def test_schemas_are_well_formed(name):
     schema = load_schema(name)
     assert schema["name"] == name

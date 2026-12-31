@@ -1,7 +1,7 @@
 """Unified 5 Hz accelerometer workflow for a study.
 
 The signal path is the existing package, called in its supported order:
-``preprocess`` -> ``grid_5hz`` -> ``quality_tables`` -> ``acc_missingness`` ->
+``preprocess`` -> ``quality_tables`` -> ``acc_missingness`` ->
 ``intensity_feature_names`` -> ``acc_intensity_features``. This subpackage adds
 what a study needs around it: reading export files with full row accounting,
 the historical jerk replay, saved stages, windows and eligibility.
@@ -53,6 +53,7 @@ from cortex2_engine.accelerometer.study.profile import (
 from cortex2_engine.accelerometer.study.replay import original_jerk_replay
 from cortex2_engine.accelerometer.study.study import (
     read_epoch_table,
+    read_measure_evidence,
     run_accelerometer_study,
     study_episodes,
 )
@@ -91,6 +92,7 @@ __all__ = [
     "process_block",
     "process_partition",
     "read_epoch_table",
+    "read_measure_evidence",
     "read_study_table",
     "resolve_measures",
     "run_accelerometer_study",

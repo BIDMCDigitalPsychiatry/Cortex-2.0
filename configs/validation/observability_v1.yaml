@@ -1,0 +1,115 @@
+# A validation run over published multimodal studies. Every setting is described in
+# docs/validation/README.md. Values below are starting points for a protocol. None is a
+# validated threshold, and no rule in use is changed by them.
+
+name: observability
+version: "1"
+output_dir: ../../outputs
+seed: 20250601
+
+# Label -> study file of a published multimodal study. They are only read.
+studies:
+  daily: daily/study.yaml          # daily EMA windows
+  weekly: weekly/study.yaml        # clinical weeks
+  hourly: hourly/study.yaml        # supplied clock hours: when is something missing
+hourly: hourly
+# People and enrollments that are the same under other names in two of the studies.
+# correspondence: correspondence.csv
+activity_measure: mad_native_5hz   # tells active from quiet hours
+day_support_fraction: 0.25         # share of a day that must be supported to count it
+
+# What makes a window a reference window. Fixed before any error is looked at. Longest
+# gap and supported share do not exist for light, whose readings are points.
+reference_windows:
+  gps: {min_supported_fraction: 0.6, min_hours_observed: 18}
+  accelerometer: {min_supported_fraction: 0.6, min_hours_observed: 18}
+  ambient_light: {min_observations: 48, min_hours_observed: 12}
+
+analyses: [reliability, sampling, missingness, thresholds, resolution]
+
+reliability: {period_days: 7, n_periods: 2, gap_days: 0, block_days: 2, min_windows: 3}
+
+loss:
+  studies: [daily, weekly]
+  slot_ms: 300000
+  retained: [0.9, 0.7, 0.5, 0.3]
+  patterns: [distributed, contiguous, repeated]
+  n_outages: 4
+  replicates: 2
+  placements: [active, quiet, "08:00"]
+  placement_retained: 0.7
+  thin: {accelerometer: 2}         # keep every second 200 ms step: no longer 5 Hz
+
+synchrony: {retained: [0.5], patterns: [contiguous], replicates: 2}
+
+mechanisms:
+  kinds: [random, calendar, activity]
+  low_share: 0.4                   # of the days, equally many for every kind
+  low_retained: 0.2
+  replicates: 2
+
+timing:
+  nominal_ms: {accelerometer: 200} # light has no schedule, so none is declared
+  jitter_strata: [0.05, 0.25]
+  known_motion_minutes: 5
+
+thresholds:
+  version: "1"
+  development_share: 0.5
+  min_participants: 20
+  max_error: {}                    # measure -> largest mean absolute error accepted
+  epoch_rules:                     # accelerometer epochs, always candidates
+    readings_40_slots_40:
+      kind: per_feature
+      measures: [mad_native_5hz]
+      min_n_used: {mad_native_5hz: 40}
+      min_occupied_slots: {mad_native_5hz: 40}
+  candidates:
+    gps_supported_25:
+      stream: gps
+      measures: &gps [supported_displacement_distance_m, supported_radius_of_gyration_m,
+                      location_entropy_nats]
+      require: {min_supported_fraction: 0.25}
+    gps_supported_50:
+      {stream: gps, measures: *gps, require: {min_supported_fraction: 0.5}}
+    gps_supported_25_gap_6h:
+      stream: gps
+      measures: *gps
+      require: {min_supported_fraction: 0.25, max_gap_ms: 21600000}
+    motion_hours_12:
+      stream: accelerometer
+      measures: &motion [original_jerk, vector_magnitude_native_5hz, enmo_native_5hz,
+                         mad_native_5hz]
+      require: {min_hours_observed: 12}
+    motion_hours_18:
+      {stream: accelerometer, measures: *motion, require: {min_hours_observed: 18}}
+    motion_all_quarters:
+      {stream: accelerometer, measures: *motion, require: {min_quarters_observed: 4}}
+    mad_epochs_40_in_12_hours:
+      stream: accelerometer
+      measures: [mad_native_5hz]
+      epoch_rules: readings_40_slots_40
+      require: {min_hours_observed: 12}
+    light_readings_24:
+      stream: ambient_light
+      measures: &light [zero_fraction, color_valid_fraction]
+      require: {min_observations: 24}
+    light_readings_24_all_quarters:
+      stream: ambient_light
+      measures: *light
+      require: {min_observations: 24, min_quarters_observed: 4}
+
+resolution:
+  anchors: [window_start, utc_epoch]
+  partial: [exclude, clip]
+  # Windows of 1_minute, 5_minutes, 1_hour, 1_day, 1_week and whole_enrollment. A length
+  # that a study above has is taken from there. The others can be made by the sensors'
+  # own workflows in the folder of this run, which reads the recordings of `base`.
+  # Lengths are compared over time that whole windows of each of them fill exactly.
+  scales:
+    published: {}                  # length -> label, when several studies have it
+    compute: []                    # e.g. [1_minute, 5_minutes, whole_enrollment]
+    base: daily
+    days: 1                        # study days that windows below a day cover
+statistics: {n_bootstrap: 1000, confidence: 0.95, min_participants: 8}
+computation: {workers: 1, memory_fraction: 0.5}

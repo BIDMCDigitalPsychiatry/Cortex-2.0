@@ -2,16 +2,15 @@
 
 Every fixture is synthetic (at most 10k rows, except the memory guard's
 subprocess records) and goes through the real
-``preprocess`` and ``grid_5hz``. Calendar tests use targeted timestamps.
-``gap_carry="midpoint"`` pins the midpoint carry as the labelled
-sensitivity; the default is no carry.
+``preprocess``. Calendar tests use targeted timestamps. Occupancy and
+supported pairs are recounted from the native rows in every scenario
+(``check_evidence``).
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
-import hashlib
 import importlib
 import itertools
 import json
@@ -26,8 +25,8 @@ import pytest
 
 from cortex2_engine.accelerometer import (
     AccPreprocessConfig,
+    acc_missingness,
     day_starts_utc_ms,
-    grid_5hz,
     preprocess,
     quality_tables,
     read_preprocess_outputs,
@@ -49,21 +48,10 @@ STATES = [
         "run_binned",
         "run_uncertain",
         "run_rate_unknown",
-        "gap_carried",
-        "gap_carried_uncertain",
         "gap_rate_unknown",
     )
 ]
 ROWS = [c.replace("ms_", "n_native_rows_") for c in STATES]
-GAP_POLICIES = ("none", "midpoint")
-GRID = [
-    "n_grid_slot_assigned",
-    "n_grid_interp_supported",
-    "n_grid_interp_gap_filled",
-    "n_grid_filtered_supported",
-    "n_grid_filtered_gap_filled",
-    "n_grid_filter_edge",
-]
 
 
 # ------------------------------------------------------------------- builders
@@ -98,23 +86,22 @@ def second_device() -> pd.DataFrame:
 
 
 def quality(df, *, window=None, config=None, meta=None, **kwargs):
-    """Runs preprocess, grid_5hz and quality_tables, checking the invariants."""
+    """Runs preprocess and quality_tables, checking the invariants."""
     res = preprocess(df, config, window=window, device_metadata=meta)
-    grid = grid_5hz(res.native, res.segments)
-    before = copy.deepcopy((res.native, res.runs, res.segments, res.report, grid))
-    q = quality_tables(res, grid, **kwargs)
-    after = (res.native, res.runs, res.segments, res.report, grid)
+    before = copy.deepcopy((res.native, res.runs, res.segments, res.report))
+    q = quality_tables(res, **kwargs)
+    after = (res.native, res.runs, res.segments, res.report)
     # Verify that the inputs remain unchanged.
     for old, new in zip(before, after, strict=True):
         if isinstance(old, pd.DataFrame):
             pd.testing.assert_frame_equal(old, new, check_exact=True)
         else:
             assert old == new
-    check(q, res, grid)
-    return q, res, grid
+    check(q, res)
+    return q, res
 
 
-def check(q, res, grid) -> None:
+def check(q, res) -> None:
     """Check quality result invariants."""
     for name, table in zip(
         NAMES, (q.epochs, q.days, q.histograms, q.record), strict=True
@@ -125,7 +112,7 @@ def check(q, res, grid) -> None:
     ws, we, e_ms = rep["window_start_ms"], rep["window_end_ms"], rep["epoch_ms"]
     start = ep["epoch_start_ms"].to_numpy()
     length = np.minimum(start + e_ms, we) - np.maximum(start, ws)
-    # The seven states partition the window in every epoch.
+    # The five states partition the window in every epoch.
     assert np.array_equal(ep[STATES].sum(axis=1).to_numpy(), length)
     assert ep[STATES].to_numpy().sum() == we - ws
     assert ep[ROWS].to_numpy().sum() == len(res.native)
@@ -142,8 +129,7 @@ def check(q, res, grid) -> None:
         assert_days_clipped(q, res)
     else:
         assert rep["daily_status"] == "deferred_unknown_timezone"
-    # Footer: policy, the hole/silence line and the same-ms conflict count.
-    assert rep["gap_carry"] in QUALITY.GAP_CARRY
+    # Footer: the hole/silence line and the same-ms conflict count.
     assert rep["max_gap_ms"] == res.report["config"]["max_gap_ms"]
     assert rep["max_gap_ms_is_default"] is (rep["max_gap_ms"] == 1_000)
     conflict = int((res.native["n_merged"] >= 2).sum())
@@ -151,11 +137,6 @@ def check(q, res, grid) -> None:
     assert rep["n_native_same_ms_conflict"] == conflict
     if len(res.native):
         assert rep["same_ms_conflict_share"] == conflict / len(res.native)
-    if rep["gap_carry"] == "none":
-        for col in ("ms_gap_carried", "ms_gap_carried_uncertain"):
-            assert (ep[col] == 0).all(), col
-            assert (ep[col.replace("ms_", "n_native_rows_")] == 0).all(), col
-        assert (ep["native_expected_gap_x1000"] == 0).all()
     # Rows and reasons agree with the preprocess report.
     words = dict(res.report["native"]["invalid_reason"])
     assert {r: int(ep[f"n_invalid_{r}"].sum()) for r in INVALID_REASONS} == words
@@ -174,17 +155,7 @@ def check(q, res, grid) -> None:
     assert (eb <= ep["n_native_valid_binned"]).all()
     assert (eu <= ep["n_native_valid_uncertain"]).all()
     assert eb.sum() + eu.sum() <= (res.native["segment_id"] >= 0).sum()
-    # Grid: provenance categories plus missing are the expected slots.
-    present = ep[GRID].sum(axis=1)
-    missing = ep["n_grid_expected"] - present
-    assert (missing >= ep["n_grid_unavailable"]).all()
-    assert (
-        ep["n_grid_filtered_supported_weighted"] <= ep["n_grid_filtered_supported"]
-    ).all()
-    inside = grid["timestamp_ms"].between(ws, we - 1)
-    assert present.sum() == inside.sum()
-    assert q.record["n_grid_rows_outside_window"].iloc[0] == (~inside).sum()
-    assert ep["n_grid_expected"].sum() == -(-we // 200) - -(-ws // 200)
+    check_evidence(q, res)
     # Histograms add up to the epoch and record counts.
     hist = q.histograms.groupby("histogram", observed=False)["n"].sum()
     assert hist["valid_interval_ms"] == ep["n_valid_intervals"].sum()
@@ -205,8 +176,48 @@ def assert_days_clipped(q, res) -> None:
     t = res.native["timestamp_ms"].to_numpy()
     n_rows = np.searchsorted(t, b, "left") - np.searchsorted(t, a, "left")
     assert q.days[ROWS].sum(axis=1).tolist() == n_rows.tolist()
-    slots = -(-b // 200) - -(-a // 200)
-    assert q.days["n_grid_expected"].tolist() == slots.tolist()
+    slots = np.maximum(b // 200 - -(-a // 200), 0)
+    assert q.days["n_slots_expected"].tolist() == slots.tolist()
+
+
+def check_evidence(q, res) -> None:
+    """Occupancy and supported pairs, recounted row by row in plain Python."""
+    ws, we, e_ms = (
+        q.report[k] for k in ("window_start_ms", "window_end_ms", "epoch_ms")
+    )
+    starts = q.epochs["epoch_start_ms"].tolist()
+    count = {s: dict.fromkeys(("n", "cut", "pairs", "ms"), 0) for s in starts}
+    bins = {s: set() for s in starts}
+    nat = res.native[res.native["segment_id"] >= 0]
+    rate = dict(
+        zip(res.segments["segment_id"], res.segments["nominal_hz"], strict=True)
+    )
+    before = None
+    for t, segment in zip(nat["timestamp_ms"], nat["segment_id"], strict=True):
+        t, own = int(t), int(t) // e_ms * e_ms
+        count[own]["n"] += 1
+        slot = t // 200 * 200
+        if slot >= max(own, ws) and slot + 200 <= min(own + e_ms, we):
+            bins[own].add(slot)
+        else:
+            count[own]["cut"] += 1
+        if before and before[1] == segment and 4.5 <= rate[segment] <= 5.5:
+            a = before[0]
+            if 150 <= t - a <= 250:
+                count[own]["pairs"] += 1
+                for s in range(a // e_ms * e_ms, t, e_ms):
+                    count[s]["ms"] += min(t, s + e_ms) - max(a, s)
+        before = (t, segment)
+    ep = q.epochs
+    assert ep["n_native_eligible"].tolist() == [count[s]["n"] for s in starts]
+    assert ep["n_slots_occupied"].tolist() == [len(bins[s]) for s in starts]
+    assert ep["n_eligible_cut_slot"].tolist() == [count[s]["cut"] for s in starts]
+    assert ep["n_supported_pairs"].tolist() == [count[s]["pairs"] for s in starts]
+    assert ep["supported_pair_ms"].tolist() == [count[s]["ms"] for s in starts]
+    parts = ep["n_slots_occupied"] + ep["n_slot_collisions"] + ep["n_eligible_cut_slot"]
+    assert (parts == ep["n_native_eligible"]).all()
+    assert (ep["n_slots_occupied"] <= ep["n_slots_expected"]).all()
+    assert (ep["supported_pair_ms"] <= ep[STATES].sum(axis=1)).all()
 
 
 def total(q, col) -> float:
@@ -223,22 +234,17 @@ def measures(q) -> dict[str, float]:
     w = sum(e[s] for s in STATES)
     xm, xu = e["native_expected_measured"], e["native_expected_uncertain"]
     xr = e["native_expected_run_x1000"] / 1000
-    xg = e["native_expected_gap_x1000"] / 1000
     vb, eb = e["n_native_valid_binned"], e["n_native_eligible_binned"]
     n_valid = e[ROWS].sum() - sum(e[f"n_invalid_{r}"] for r in INVALID_REASONS)
     f, prov = q.report["expected_rate_hz"], q.report["expected_rate_provenance"]
     verified = prov.startswith("verified")
-    midpoint = q.report["gap_carry"] == "midpoint"
     protocol = na(n_valid, w * f / 1000) if f else np.nan
     n_eligible = n_valid
     if q.report["exclude_ambiguous_zero"]:
         n_eligible -= e["n_native_ambiguous_zero"]
     protocol_eligible = na(n_eligible, w * f / 1000) if f else np.nan
-    supported = e[["n_grid_slot_assigned", "n_grid_interp_supported"]].sum()
-    supported += e["n_grid_filtered_supported"]
     observed = na(e["ms_run_binned"], w)
     unknown = e["ms_run_rate_unknown"] + e["ms_gap_rate_unknown"]
-    carried_share = na(e["ms_run_binned"] + e["ms_gap_carried"], w)
     return {
         "native_completeness_rate_known": na(vb, xm),
         "feature_eligible_completeness_rate_known": na(eb, xm),
@@ -252,24 +258,20 @@ def measures(q) -> dict[str, float]:
             protocol_eligible if prov == "assumed" else np.nan
         ),
         "native_completeness_rate_uncertain": na(e["n_native_valid_uncertain"], xu),
-        "canonical_coverage": na(supported, e["n_grid_expected"]),
+        "slot_occupancy": na(e["n_slots_occupied"], e["n_slots_expected"]),
         "observed_rate_share": observed,
         "rate_known_share": 1.0 if verified else observed,
         "ms_rate_unobserved": w - e["ms_run_binned"],
         "ms_rate_unknown": 0 if verified else unknown,
-        "ms_rate_uncertain": e["ms_run_uncertain"] + e["ms_gap_carried_uncertain"],
-        "ms_silence": e[STATES[4:]].sum(),
+        "ms_rate_uncertain": e["ms_run_uncertain"],
+        "ms_silence": e["ms_gap_rate_unknown"],
         "shortfall_clock": xr - xm,
-        "native_completeness_midpoint_carry": na(vb, xr + xg) if midpoint else np.nan,
-        "rate_known_share_midpoint_carry": carried_share if midpoint else np.nan,
     }
 
 
 def expected(q) -> float:
-    """Xr + Xg of the record, in samples (Xg is 0 with no carry)."""
-    return (
-        total(q, "native_expected_run_x1000") + total(q, "native_expected_gap_x1000")
-    ) / 1000
+    """Expected native samples of the binned runs."""
+    return total(q, "native_expected_run_x1000") / 1000
 
 
 # ------------------------------------------------------------------- tests
@@ -281,19 +283,14 @@ def all_states_record() -> pd.DataFrame:
     return pd.concat([df, rows(t_irr), rows(t_unknown)], ignore_index=True)
 
 
-@pytest.mark.parametrize("gap_carry", ["none", "midpoint"])
-def test_time_states_partition_window(gap_carry):
+def test_time_states_partition_window():
     df = all_states_record()
     window = (T0 - 60_000, T0 + 1_320_000 + 2 * HOUR)
-    q, res, _ = quality(df, window=window, tz_name="UTC", gap_carry=gap_carry)
+    q, res = quality(df, window=window, tz_name="UTC")
     fits = res.runs["rate_fit"].astype(str).tolist()
     assert {"binned", "irregular", "too_short"} <= set(fits)
     assert (res.runs["rate_source"] == "none").sum() == 1
     totals = q.epochs[STATES].sum()
-    carried = ["ms_gap_carried", "ms_gap_carried_uncertain"]
-    if gap_carry == "none":
-        assert (totals[carried] == 0).all()
-        totals = totals.drop(carried)
     assert (totals > 0).all(), totals[totals == 0]
     assert (
         q.days[STATES].sum(axis=1).tolist()
@@ -305,14 +302,14 @@ def test_time_states_partition_window(gap_carry):
 
 
 def test_empty_epoch_keeps_expected():
-    # 5 Hz with a 30 s hole from 20 s to 50 s (quality.md section 4). With no carry
-    # the empty epochs keep their window-based denominators (grid slots, and
+    # 5 Hz with a 30 s hole from 20 s to 50 s (quality.md section 4). The
+    # empty epochs keep their window-based denominators (bins, and
     # time x f under an external rate); the conditional native measure is
     # NA there, never 0.
     t = regular(5, 120)
     t = t[(t < T0 + 20_000) | (t >= T0 + 50_000)]
     assumed = {"expected_rate_hz": 5, "expected_rate_provenance": "assumed"}
-    q, _, _ = quality(rows(t), window=(T0, T0 + 120_000), tz_name="UTC", **assumed)
+    q, _ = quality(rows(t), window=(T0, T0 + 120_000), tz_name="UTC", **assumed)
     hole = q.epochs.iloc[2:5]
     # The second run's support starts 100 ms before its first sample.
     assert hole["native_expected_run_x1000"].tolist() == [0, 0, 500]
@@ -323,10 +320,11 @@ def test_empty_epoch_keeps_expected():
     # (quality.md, Limitations).
     per_epoch = hole["n_native_valid_binned"] / hole["native_expected_measured"]
     np.testing.assert_array_equal(per_epoch.to_numpy(), [np.nan, np.nan, 0.0])
-    assert hole["n_grid_expected"].tolist() == [50, 50, 50]
+    assert hole["n_slots_expected"].tolist() == [50, 50, 50]
     assert (hole[STATES].sum(axis=1) * 5 / 1000).tolist() == [50, 50, 50]
+    assert hole["n_slots_occupied"].tolist() == [0, 0, 0]
     day = q.days.iloc[0]
-    assert day["n_grid_expected"] == 600
+    assert day["n_slots_expected"] == 600
     assert day[STATES].sum() * 5 / 1000 == 600  # the assumed-rate denominator
     # Run supports [0, 19.9 s) and [49.9 s, 119.9 s); the rest is silence.
     assert day["native_expected_measured"] == (19_900 + 70_000) * 5 / 1000
@@ -335,41 +333,24 @@ def test_empty_epoch_keeps_expected():
     assert m["native_completeness_rate_known"] == 450 / 449.5
     assert np.isnan(m["native_completeness_verified"])
 
-    # Sensitivity: the midpoint carry fills the hole at the bin.
-    q, _, _ = quality(
-        rows(t), window=(T0, T0 + 120_000), tz_name="UTC", gap_carry="midpoint"
-    )
-    ep = q.epochs
-    hole = ep.iloc[2:5]
-    native = hole["native_expected_run_x1000"] + hole["native_expected_gap_x1000"]
-    assert native.tolist() == [50_000, 50_000, 50_000]
-    assert hole["n_native_valid_binned"].tolist() == [0, 0, 0]
-    assert hole["n_grid_expected"].tolist() == [50, 50, 50]
-    assert hole[GRID].to_numpy().sum() == 0
-    # The empty epochs stay in the day denominator: 120 s at 5 Hz.
-    day = q.days.iloc[0]
-    assert (
-        day["native_expected_run_x1000"] + day["native_expected_gap_x1000"] == 600_000
-    )
-    assert day["n_grid_expected"] == 600
-
 
 def test_rate_unknown_is_na_not_zero():
     # Ten samples: a too_short run with no binned run to borrow from.
     t = regular(5, 2, T0 + 20_000)
-    q, res, _ = quality(rows(t), window=(T0, T0 + 60_000))
+    q, res = quality(rows(t), window=(T0, T0 + 60_000))
     assert res.runs["rate_source"].astype(str).tolist() == ["none"]
     assert total(q, "ms_run_rate_unknown") == 9 * 200 + 1
     assert total(q, "ms_gap_rate_unknown") == 60_000 - (9 * 200 + 1)
     assert expected(q) == 0  # completeness is NA (0 / 0), never 0
     assert total(q, "native_expected_uncertain") == 0
     assert total(q, "n_native_rows_run_rate_unknown") == 10
-    assert total(q, "n_grid_unavailable") == 10  # no grid, the slots shown
+    assert total(q, "n_slots_occupied") == 10  # seen, whatever the rate
+    assert total(q, "supported_pair_ms") == 0  # no 5 Hz period established
     assert q.days.empty  # no zone: days deferred
 
     # Rows but no run at all (all values NaN): the window is gap_rate_unknown.
     nan = rows(regular(5, 10, T0 + 20_000), np.full((50, 3), np.nan))
-    q, res, _ = quality(nan, window=(T0, T0 + 60_000))
+    q, res = quality(nan, window=(T0, T0 + 60_000))
     assert res.runs.empty
     assert total(q, "ms_gap_rate_unknown") == 60_000
     assert total(q, "n_native_rows_gap_rate_unknown") == 50
@@ -377,7 +358,7 @@ def test_rate_unknown_is_na_not_zero():
 
 
 def _gap_case(case: str):
-    """Records for the carry rule; the window ends where the last support does."""
+    """Records with silence; the window ends where the last support does."""
     a = regular(5, 60)
     if case == "same_bin":
         return rows(np.r_[a, regular(5, 60, T0 + 90_000)]), (T0, T0 + 149_900)
@@ -396,97 +377,72 @@ def _gap_case(case: str):
     "case",
     ["same_bin", "different_bins", "too_short_between", "irregular_between", "ends"],
 )
-def test_gap_carry_rule(case):
-    # The midpoint carry, kept bit for bit as the labelled sensitivity.
+def test_silence_carries_no_rate(case):
+    # Whatever lies beside a silence, no expected sample is put into it.
     df, window = _gap_case(case)
-    q, res, _ = quality(df, window=window, gap_carry="midpoint")
+    q, res = quality(df, window=window)
     s = q.epochs[STATES].sum()
-    gap_x1000 = total(q, "native_expected_gap_x1000")
-    assert s["ms_gap_rate_unknown"] == s["ms_multi_source"] == 0
-    if case == "same_bin":
-        # Run supports end 100 ms past the samples: [59.9 s, 89.9 s) carried.
-        assert s["ms_gap_carried"] == 30_000 and gap_x1000 == 30_000 * 5
-    elif case == "different_bins":
-        # [59.9 s, 89.95 s) split at 74.925 s: each half at its own bin.
-        assert s["ms_gap_carried"] == 30_050
-        assert gap_x1000 == 15_025 * 5 + 15_025 * 10
-    elif case == "too_short_between":
-        assert res.runs["rate_fit"].astype(str).tolist()[1] == "too_short"
+    silence = {
+        "same_bin": 30_000,  # run supports end 100 ms past the samples
+        "different_bins": 30_050,
+        "too_short_between": 20_000,
+        "ends": 19_900 + 20_100,
+    }
+    if case in silence:
+        assert s["ms_gap_rate_unknown"] == silence[case]
+    if case == "too_short_between":
         assert res.runs["rate_source"].astype(str).tolist()[1] == "neighbour_segment"
-        # The burst keeps its own time as uncertain; each gap beside it is
-        # split, half carried at the bin, half at the burst's rate.
         assert s["ms_run_uncertain"] == 2_000
-        assert s["ms_gap_carried"] == s["ms_gap_carried_uncertain"] == 10_000
-        assert gap_x1000 == 10_000 * 5
-        assert total(q, "native_expected_uncertain") == pytest.approx(12_000 * 5 / 1000)
-    elif case == "irregular_between":
+        assert total(q, "native_expected_uncertain") == pytest.approx(10)
+    if case == "irregular_between":
         assert res.runs["rate_fit"].astype(str).tolist()[1] == "irregular"
         assert s["ms_run_uncertain"] > 0
-        # Two gaps, each split at its midpoint: the halves differ by <= 1 ms.
-        assert abs(s["ms_gap_carried"] - s["ms_gap_carried_uncertain"]) <= 2
-    else:
-        # Silence at the window ends is carried from the one run beside it.
-        assert s["ms_gap_carried"] == 19_900 + 20_100
-        assert gap_x1000 == 40_000 * 5
 
 
 def test_stray_sample_in_long_silence():
-    # Two 60 s runs 20 h apart. Under the midpoint sensitivity they are
-    # carried end to end, and one stray sample at 10 h (a too_short run with
-    # no rate) takes the half of the silence on each side out of the carried
-    # denominator: the share halves and the carried completeness about
-    # doubles (the stray-sample effect, quality.md section 3). With no carry
-    # the stray sample changes no measure but the rate-unknown time it
-    # occupies.
+    # Two 60 s runs 20 h apart, with and without one stray sample at 10 h (a
+    # too_short run with no rate). It changes no measure but the rate-unknown
+    # time and the bin it occupies.
     t = np.r_[regular(5, 60), regular(5, 60, T0 + 20 * HOUR)]
     window = (T0, T0 + 20 * HOUR + 60_000)
-    m = {}
-    for policy, stray in itertools.product(("midpoint", "none"), (0, 1)):
+    m, slots = [], []
+    for stray in (0, 1):
         times = np.sort(np.r_[t, [T0 + 10 * HOUR] * stray])
-        q, res, _ = quality(rows(times), window=window, gap_carry=policy)
-        m[policy, stray] = measures(q)
+        q, res = quality(rows(times), window=window)
+        m.append(measures(q))
+        slots.append(total(q, "n_slots_occupied"))
     assert res.runs["rate_source"].astype(str).tolist() == ["run", "none", "run"]
-    s = q.epochs[STATES].sum()
-    assert s["ms_gap_rate_unknown"] == 35_970_100 + 35_969_999
-    share = [m["midpoint", k]["rate_known_share_midpoint_carry"] for k in (0, 1)]
-    carried = [m["midpoint", k]["native_completeness_midpoint_carry"] for k in (0, 1)]
-    assert share[0] == 1 and share[1] == pytest.approx(0.5008, abs=1e-4)
-    assert carried[1] / carried[0] == pytest.approx(1 / share[1])
-    a, b = m["none", 0], m["none", 1]
-    for key, value in a.items():
-        if key not in ("ms_silence", "native_completeness_rate_uncertain"):
-            assert value == b[key] or np.isnan(value) and np.isnan(b[key]), key
-    assert a["ms_silence"] - b["ms_silence"] == 1  # the stray sample's 1 ms
+    assert slots == [600, 601]
+    for key, value in m[0].items():
+        if key not in ("ms_silence", "slot_occupancy"):
+            assert value == m[1][key] or np.isnan(value) and np.isnan(m[1][key]), key
+    assert m[0]["ms_silence"] - m[1]["ms_silence"] == 1  # the stray sample's 1 ms
 
 
 def test_max_gap_continuity():
-    def hole(dt_ms, policy="midpoint"):
+    def hole(dt_ms):
         a = regular(5, 60)
         b = regular(5, 60, int(a[-1]) + dt_ms)
-        return quality(
-            rows(np.r_[a, b]), window=(T0, int(b[-1]) + 100), gap_carry=policy
-        )
+        return quality(rows(np.r_[a, b]), window=(T0, int(b[-1]) + 100))
 
-    # No carry: a hole up to max_gap_ms is inside its run and counted at the
+    # A hole up to max_gap_ms is inside its run and counted at the
     # run's observed rate (level 3); one ms more is silence, and the
     # rate-known denominator drops by about (gap - P) x f samples (a jump).
-    n1, n2 = (measures(hole(dt, "none")[0]) for dt in (1_000, 1_001))
+    n1, n2 = (measures(hole(dt)[0]) for dt in (1_000, 1_001))
     assert n1["native_completeness_rate_known"] == pytest.approx(600 / 603.5)
     assert n2["native_completeness_rate_known"] == pytest.approx(600 / 599.5)
     assert n1["ms_silence"] == 0 and n2["ms_silence"] == 801
     assert n1["observed_rate_share"] == 1 > n2["observed_rate_share"]
 
-    q1, r1, _ = hole(1_000)  # bridged: one run
-    q2, r2, _ = hole(1_001)  # split: two runs
+    q1, r1 = hole(1_000)  # bridged: one run
+    q2, r2 = hole(1_001)  # split: two runs
     assert len(r1.runs) == 1 and len(r2.runs) == 2
-    short1 = expected(q1) - total(q1, "n_native_valid_binned")
-    short2 = expected(q2) - total(q2, "n_native_valid_binned")
-    assert short1 == pytest.approx(3.5) and short2 == pytest.approx(3.505)
-    assert abs(short1 - short2) < 1
-    assert total(q1, "ms_gap_carried") == 0 and total(q2, "ms_gap_carried") == 801
     assert total(q1, "n_intervals_bridging_missing") == 1
     assert total(q2, "n_intervals_bridging_missing") == 0
     assert q2.record["n_segment_gaps"].iloc[0] == 1
+    # Neither hole is supported time, whichever side of max_gap_ms it is on.
+    for q in (q1, q2):
+        assert total(q, "supported_pair_ms") == 2 * 299 * 200
 
 
 def _parts(q) -> dict[str, float]:
@@ -497,7 +453,6 @@ def _parts(q) -> dict[str, float]:
         "clock": xr - xm,
         "delivery": xm - rows_b,
         "invalid": rows_b - total(q, "n_native_valid_binned"),
-        "gap": total(q, "native_expected_gap_x1000") / 1000,
         "xr": xr,
         "xm": xm,
     }
@@ -516,13 +471,11 @@ def test_shortfall_parts(case):
     else:
         df = rows(regular(5, 120))
         df.loc[100:104, "x"] = 40.0
-    q, res, _ = quality(df, window=(T0, int(df["timestamp_ms"].max()) + 100))
+    q, res = quality(df, window=(T0, int(df["timestamp_ms"].max()) + 100))
     assert res.runs["rate_fit"].astype(str).tolist() == ["binned"]
     p = _parts(q)
     shortfall = expected(q) - total(q, "n_native_valid_binned")
-    assert p["clock"] + p["delivery"] + p["invalid"] + p["gap"] == pytest.approx(
-        shortfall
-    )
+    assert p["clock"] + p["delivery"] + p["invalid"] == pytest.approx(shortfall)
     if case == "clock":
         assert p["clock"] / p["xr"] == pytest.approx(0.01, abs=0.001)
         assert abs(p["delivery"]) < 1
@@ -536,38 +489,27 @@ def test_shortfall_parts(case):
 
 @pytest.mark.parametrize("rate", [5, 25, 100])
 def test_expected_exact_and_additive(rate):
-    # The run support ends half a period after the last sample. With no
-    # carry the rest of the window is rate-unknown; under the midpoint
-    # sensitivity it is carried, so every epoch expects exactly 10 s x rate.
-    cols = ["native_expected_run_x1000", "native_expected_gap_x1000"]
+    # The run support ends half a period after the last sample; the rest of
+    # the window is rate-unknown.
     half = 500 // rate
-    for policy in GAP_POLICIES:
-        q, _, _ = quality(
-            rows(regular(rate, 60)),
-            window=(T0, T0 + 60_000),
-            tz_name="Europe/London",
-            gap_carry=policy,
-        )
-        native = q.epochs[cols].sum(axis=1)
-        assert native.sum() == q.days[cols].to_numpy().sum()
-        assert q.epochs[cols[0]].sum() == (60_000 - half) * rate
-        if policy == "midpoint":
-            assert (native == 10_000 * rate).all()  # every 10 s epoch, exactly
-            assert native.sum() == 60_000 * rate
-        else:
-            assert q.epochs[cols[1]].sum() == 0
-            assert total(q, "ms_gap_rate_unknown") == half
+    q, _ = quality(
+        rows(regular(rate, 60)), window=(T0, T0 + 60_000), tz_name="Europe/London"
+    )
+    native = q.epochs["native_expected_run_x1000"]
+    assert native.sum() == q.days["native_expected_run_x1000"].sum()
+    assert native.tolist() == [10_000 * rate] * 5 + [(10_000 - half) * rate]
+    assert total(q, "ms_gap_rate_unknown") == half
 
 
 @pytest.mark.parametrize("hole", [200, 401])
 def test_rate_change_straddle_is_the_sum_of_its_parts(hole):
     # The supports touch (200 ms) or leave a 251 ms hole (401 ms) inside one
     # recording segment: either way the runs meet at the midpoint, rounded
-    # up so both end samples stay in their runs, and nothing is carried.
+    # up so both end samples stay in their runs.
     slow = regular(5, 120)
     t = np.r_[slow, regular(10, 120, int(slow[-1]) + hole)]
     we = int(t[-1]) + 50
-    q, res, _ = quality(rows(t), window=(T0, we))
+    q, res = quality(rows(t), window=(T0, we))
     assert res.runs["rate_bin_hz"].tolist() == [5.0, 10.0]
     assert res.runs["recording_segment_id"].nunique() == 1
     end0, start1 = res.runs["end_ms"].iloc[0], res.runs["start_ms"].iloc[1]
@@ -578,18 +520,15 @@ def test_rate_change_straddle_is_the_sum_of_its_parts(hole):
     assert q.epochs["native_expected_run_x1000"].iloc[k] == want
     assert total(q, "native_expected_run_x1000") == (m - T0) * 5 + (we - m) * 10
     assert total(q, "ms_run_binned") == we - T0
-    assert total(q, "ms_gap_carried") == 0
 
 
 def test_uncertain_never_pooled():
     t = irregular(60, T0)
-    q, res, _ = quality(rows(t), window=(T0, int(t[-1]) + 1))
+    q, res = quality(rows(t), window=(T0, int(t[-1]) + 1))
     assert res.runs["rate_fit"].astype(str).tolist() == ["irregular"]
     for col in (
         "ms_run_binned",
-        "ms_gap_carried",
         "native_expected_run_x1000",
-        "native_expected_gap_x1000",
         "native_expected_measured",
         "n_native_valid_binned",
         "n_native_rows_run_binned",
@@ -605,7 +544,7 @@ def test_unstable_binned_run_is_uncertain():
     a = regular(5, 900)
     burst = regular(10, 10, int(a[-1]) + 100)
     t = np.r_[a, burst, regular(5, 900, int(burst[-1]) + 200)]
-    q, res, _ = quality(rows(t), window=(T0, int(t[-1]) + 100))
+    q, res = quality(rows(t), window=(T0, int(t[-1]) + 100))
     assert res.runs[["rate_fit", "rate_unstable"]].astype(str).values.tolist() == [
         ["binned", "True"]
     ]
@@ -615,40 +554,40 @@ def test_unstable_binned_run_is_uncertain():
     assert total(q, "native_expected_uncertain") == pytest.approx(s.sum() * 5 / 1000)
 
 
-def test_rows_off_timeline_in_carried_gap():
-    # 30 s of non-finite rows between two binned runs: the rows lie in carried
-    # gap time and count towards recording completeness, not validity.
+def test_rows_off_timeline_in_silence():
+    # 30 s of non-finite rows between two binned runs: the rows lie in
+    # rate-unknown silence and leave the rate-known denominator, but stay
+    # counted.
     df = rows(regular(5, 120))
     df.loc[200:349, ["x", "y", "z"]] = np.nan
-    q, _, _ = quality(df, window=(T0, T0 + 120_000))
-    # No carry: the rows lie in rate-unknown silence and leave the
-    # rate-known denominator, but stay counted.
+    q, _ = quality(df, window=(T0, T0 + 120_000))
     assert total(q, "ms_gap_rate_unknown") == 30_100  # [39.9 s, 70.0 s)
     assert total(q, "n_native_rows_gap_rate_unknown") == 150
     assert measures(q)["native_completeness_rate_known"] == 450 / 449.5
-    q, _, _ = quality(df, window=(T0, T0 + 120_000), gap_carry="midpoint")
-    assert total(q, "ms_gap_carried") == 30_100
-    assert total(q, "n_native_rows_gap_carried") == 150
-    assert total(q, "n_native_rows_gap_rate_unknown") == 0
-    rows_b = total(q, "n_native_rows_run_binned")
-    assert rows_b == total(q, "n_native_valid_binned") == 450
-    assert (rows_b + total(q, "n_native_rows_gap_carried")) / expected(q) == 1
+    assert total(q, "n_native_rows_run_binned") == 450
 
 
-def test_rows_off_timeline_in_uncertain_carried_gap():
-    # The same between two irregular runs: carried at their estimated rate,
-    # rows counted in the uncertain carried state, never in the binned one.
+def test_rows_off_timeline_beside_irregular_runs():
     t = irregular(200, T0)
     df = rows(t)
     off = (t >= T0 + 90_000) & (t < T0 + 110_000)
     df.loc[off, ["x", "y", "z"]] = np.nan
-    q, _, _ = quality(df, window=(T0, int(t[-1]) + 1))
-    assert total(q, "n_native_rows_gap_rate_unknown") == off.sum()
-    q, res, _ = quality(df, window=(T0, int(t[-1]) + 1), gap_carry="midpoint")
+    q, res = quality(df, window=(T0, int(t[-1]) + 1))
     assert set(res.runs["rate_fit"].astype(str)) == {"irregular"}
-    assert total(q, "n_native_rows_gap_carried_uncertain") == off.sum()
-    assert total(q, "ms_gap_carried_uncertain") > 0
-    assert total(q, "ms_gap_carried") == total(q, "n_native_rows_gap_carried") == 0
+    assert total(q, "n_native_rows_gap_rate_unknown") == off.sum()
+
+
+def test_an_irregular_5_hz_run_has_supported_time():
+    # Jitter of up to 45 ms on a complete recording: the measured rate is
+    # 5.0005 Hz, not the 5 Hz bin. Its 150-250 ms pairs still count.
+    k = np.arange(3000)
+    jitter = np.random.default_rng(45).integers(-45, 46, k.size)
+    t = T0 + 100 + 200 * k + jitter
+    q, res = quality(rows(t), window=(T0, T0 + 600_000))
+    assert res.runs["rate_fit"].astype(str).tolist() == ["irregular"]
+    assert res.segments["nominal_hz"][0] == pytest.approx(5, abs=0.01)
+    dt = np.diff(t)
+    assert total(q, "supported_pair_ms") == dt[(dt >= 150) & (dt <= 250)].sum() > 0
 
 
 def test_invalid_class_split():
@@ -657,7 +596,7 @@ def test_invalid_class_split():
     df = rows(regular(5, 60))
     df.loc[30, ["x", "y", "z"]] = 0.0  # ambiguous zero: valid, not eligible
     df.loc[60, "x"] = 40.0  # out_of_range: confirmed invalid
-    q, _, _ = quality(df)
+    q, _ = quality(df)
     got = {c: total(q, c) for c in q.epochs.columns if "n_invalid_binned_" in c}
     assert got == {
         "n_invalid_binned_source": 0,
@@ -675,7 +614,7 @@ def test_missing_sample_interval_ties(period):
     late = int(np.searchsorted(t, T0 + 10_000))
     t[tie] += period // 2  # an interval of exactly 1.5 P: not missing
     t[late] += period // 2 + 1  # 1.5 P + 1 ms: missing, across the 10 s edge
-    q, _, grid = quality(rows(t), window=(T0, T0 + 30_000))
+    q, _ = quality(rows(t), window=(T0, T0 + 30_000))
     ep = q.epochs
     # One bin per ms: 1.5 P and 1.5 P + 1 land in their own bins.
     hist = q.histograms.query("histogram == 'valid_interval_ms'")
@@ -689,81 +628,176 @@ def test_missing_sample_interval_ties(period):
     }
     assert ep["n_intervals_bridging_missing"].tolist() == [0, 1, 0]
     assert ep["ms_intervals_bridging_missing"].sum() == period * 3 // 2 + 1
-    # Inclusion: a gap-filled slot lies in an epoch with a bridging interval.
-    filled = ep["n_grid_interp_gap_filled"] + ep["n_grid_filtered_gap_filled"]
-    assert filled.sum() >= 1
-    assert (ep.loc[filled > 0, "n_intervals_bridging_missing"] > 0).all()
-    assert grid.loc[grid["is_gap_filled"], "timestamp_ms"].tolist() == [T0 + 10_000]
 
 
-def test_grid_partition():
-    # Slot path (5 Hz), then the anti-alias path (50 Hz) in one recording
-    # segment: the epoch at the change holds both kinds of rows.
-    slow = regular(5, 120, T0 + 50)  # off the slots: the inferred window
-    fast = regular(50, 120, int(slow[-1]) + 200)
-    fast = fast[(fast < fast[3000]) | (fast >= fast[3000] + 600)]  # a 600 ms hole
-    t = np.r_[slow, fast]
-    q, res, grid = quality(rows(t))
-    assert res.segments["grid_path"].astype(str).tolist() == ["slot", "aa"]
-    ep = q.epochs
-    mixed = (ep["n_grid_slot_assigned"] > 0) & (
-        ep["n_grid_filtered_supported"] + ep["n_grid_filter_edge"] > 0
-    )
-    assert mixed.sum() == 1
-    assert q.record["n_grid_rows_outside_window"].iloc[0] == 1  # slot rounding
-    # Weighted: supported filtered rows with a weight > 0.
-    aa = grid["value_source"] == "aa_filtered"
-    w = grid["filter_gap_weight"].astype(np.float64)
-    supported_w = aa & grid["is_valid"] & ~grid["is_gap_filled"] & (w > 0)
-    assert total(q, "n_grid_filtered_supported_weighted") == supported_w.sum() > 0
-    # The weight sum is over category 6 only, never the filter edges: a 5 to
-    # 10 Hz record has edge rows with a weight > 0.
-    q6, _, g6 = quality(rows(np.r_[regular(5, 30), regular(10, 30, T0 + 30_000)]))
-    for qq, gg in ((q, grid), (q6, g6)):
-        aa = gg["value_source"] == "aa_filtered"
-        w = gg["filter_gap_weight"].astype(np.float64)
-        assert total(qq, "filter_gap_weight_sum") == pytest.approx(
-            w[aa & gg["is_valid"]].sum()
-        )
-    assert w[aa & ~g6["is_valid"]].sum() > 0
-    # Deleting native rows only lowers canonical coverage.
-    supported = ["n_grid_slot_assigned", "n_grid_interp_supported"]
-    supported += ["n_grid_filtered_supported"]
-    drop = np.random.default_rng(5).choice(t.size - 2, 40, replace=False) + 1
-    q2, _, _ = quality(rows(np.delete(t, drop)), window=(int(t[0]), int(t[-1]) + 1))
-    assert (q2.epochs[supported].sum(axis=1) <= ep[supported].sum(axis=1)).all()
-    assert q2.epochs[supported].to_numpy().sum() < ep[supported].to_numpy().sum()
+def evidence(t_ms, *, declared=5.0, window=None, epoch_ms=10_000, **kwargs):
+    """Quality epochs of a short recording whose 5 Hz rate is declared."""
+    df = rows(T0 + np.asarray(t_ms)).assign(sampling_hz=declared)
+    return quality(df, window=window, epoch_ms=epoch_ms, **kwargs)
 
 
-def test_grid_unavailable_segment():
-    # 2 Hz (below the slot band) and ten samples with no rate: no grid.
-    slow = regular(2, 60)
-    burst = regular(5, 2, int(slow[-1]) + 10_000)
-    q, res, grid = quality(rows(np.r_[slow, burst]))
-    why = res.segments["grid_unavailable_reason"].astype(str).tolist()
-    assert why == ["rate_below_slot_band", "rate_unknown"]
-    assert grid.empty
-    seg = res.segments
-    slots = (seg["end_ms"] // 200 - -(-seg["start_ms"] // 200) + 1).sum()
-    assert total(q, "n_grid_unavailable") == slots
-    assert total(q, "n_native_rows_run_uncertain") == slow.size
-    assert total(q, "n_native_rows_run_rate_unknown") == burst.size
+def test_occupancy_and_supported_time_by_hand():
+    # Readings at 0, 200, 400, 600, 1000 and 1200 ms in a 1,400 ms window of an
+    # established 5 Hz recording. Bins 0-5 and 6 hold readings at 0, 1, 2, 3, 5
+    # and 6: six of seven. The 400 ms interval is not one 5 Hz period, so four
+    # pairs of 200 ms are supported: 800 ms. Nothing is added at 800 ms or at
+    # the window ends.
+    q, res = evidence([0, 200, 400, 600, 1000, 1200], window=(T0, T0 + 1_400))
+    assert res.segments["nominal_hz"].tolist() == [5.0]
+    assert len(res.native) == 6
+    e = q.epochs.iloc[0]
+    assert (e["n_slots_occupied"], e["n_slots_expected"]) == (6, 7)
+    assert (e["n_supported_pairs"], e["supported_pair_ms"]) == (4, 800)
+    assert (e["n_slot_collisions"], e["n_eligible_cut_slot"]) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "dt, supported", [(149, 0), (150, 1), (200, 1), (250, 1), (251, 0), (400, 0)]
+)
+def test_supported_interval_bounds(dt, supported):
+    q, _ = evidence([0, 200, 200 + dt], window=(T0, T0 + 1_000))
+    assert total(q, "n_supported_pairs") == 1 + supported
+    assert total(q, "supported_pair_ms") == 200 + supported * dt
+
+
+def test_a_supported_pair_is_divided_at_the_epoch_edge():
+    # 9,900 -> 10,050 -> 10,250: 100 ms in the first epoch, 50 + 200 in the
+    # second. The pair is counted once, at its later reading.
+    q, _ = evidence([9_700, 9_900, 10_050, 10_250], window=(T0, T0 + 20_000))
+    assert q.epochs["supported_pair_ms"].tolist() == [300, 250]
+    assert q.epochs["n_supported_pairs"].tolist() == [1, 2]
+    # Exact boundaries: a reading on the edge belongs to the later epoch.
+    q, _ = evidence([9_800, 10_000, 10_200], window=(T0, T0 + 20_000))
+    assert q.epochs["n_native_eligible"].tolist() == [1, 2]
+    assert q.epochs["supported_pair_ms"].tolist() == [200, 200]
+
+
+def test_jitter_at_a_bin_edge_costs_occupancy_not_support():
+    # A complete 5 Hz recording whose readings fall on the bin edges, 8 ms
+    # early and late in turn: two readings share a bin and the next one stays
+    # empty. Half the bins are empty although no reading is missing. The same
+    # recording 100 ms later fills them all. Occupancy depends on this phase;
+    # supported pair time does not.
+    k = np.arange(300)
+    jitter = np.where(k % 2, -8, 8)
+    for shift, occupied in ((0, 25), (100, 50)):
+        q, _ = quality(rows(T0 + 200 * k + jitter + shift), window=(T0, T0 + 60_000))
+        e = q.epochs.iloc[2]
+        assert (e["n_native_eligible"], e["n_slots_occupied"]) == (50, occupied)
+        assert e["n_slot_collisions"] == 50 - occupied
+        assert e["supported_pair_ms"] == 10_000
+
+
+def test_partial_epochs_count_whole_bins():
+    # Window from 3,150 ms to 34,950 ms. The first epoch holds the whole bins
+    # from 3,200 ms (34); the last ends with the bin before 34,800 ms (24).
+    # Readings in the cut bins are kept and counted apart.
+    t = T0 + 50 + 200 * np.arange(200)
+    q, _ = quality(rows(t), window=(T0 + 3_150, T0 + 34_950))
+    e = q.epochs
+    assert e["n_slots_expected"].tolist() == [34, 50, 50, 24]
+    assert e["n_slots_occupied"].tolist() == [34, 50, 50, 24]
+    assert e["n_eligible_cut_slot"].tolist() == [0, 0, 0, 1]
+    # A window inside one bin has no whole bin: no denominator, with a state.
+    q, _ = quality(rows([T0 + 50]), window=(T0 + 10, T0 + 150))
+    m = acc_missingness(q.epochs).iloc[0]
+    assert m["state"] == "no_whole_slot" and np.isnan(m["slot_occupancy"])
+    assert total(q, "n_native_eligible") == total(q, "n_eligible_cut_slot") == 1
+
+
+def test_mixed_rates_support_the_5_hz_part_only():
+    slow = regular(5, 120)
+    fast = regular(10, 120, int(slow[-1]) + 200)
+    q, res = quality(rows(np.r_[slow, fast]), window=(T0, T0 + 240_000))
+    assert res.segments["nominal_hz"].tolist() == [5, 10]
+    # 600 readings and the first faster one, 200 ms after the last of them.
+    assert total(q, "supported_pair_ms") == 600 * 200
+    # Bins at 10 Hz are occupied once each; the other readings are collisions.
+    e = q.epochs.iloc[20]
+    assert (e["n_slots_occupied"], e["n_slot_collisions"]) == (50, 50)
+
+
+@pytest.mark.parametrize("case", ["unique", "copy", "conflict"])
+def test_deleting_one_delivered_row(case):
+    # What one deletion may change, for the three kinds of delivered row.
+    t = regular(5, 60)
+    df = rows(t)
+    if case == "copy":
+        df = pd.concat([df, df.iloc[[100]]], ignore_index=True)
+    if case == "conflict":
+        other = df.iloc[[100]].assign(x=0.5)
+        df = pd.concat([df, other], ignore_index=True)
+    window = (T0, T0 + 60_000)
+    q1, r1 = quality(df, window=window)
+    q2, r2 = quality(df.drop(index=100), window=window)
+    columns = ["n_native_eligible", "n_slots_occupied"]
+    columns += ["n_supported_pairs", "supported_pair_ms"]
+    change = (q2.epochs[columns].sum() - q1.epochs[columns].sum()).tolist()
+    values = [r.native.set_index("timestamp_ms")["x_g"].get(t[100]) for r in (r1, r2)]
+    if case == "unique":
+        # One reading, its bin and the two pairs it was part of. No pair is
+        # formed over the hole.
+        assert change == [-1, -1, -2, -400] and values == [0.0, None]
+    elif case == "copy":
+        assert change == [0, 0, 0, 0] and values == [0.0, 0.0]
+    else:
+        # The other delivered reading is no longer in conflict and counts.
+        assert change == [1, 1, 2, 400]
+        assert np.isnan(values[0]) and values[1] == 0.5
+
+
+def test_zeros_and_units_in_the_evidence():
+    # A zero on one axis is a reading. An all-zero vector is flagged, counted
+    # and left out by default. g and m/s2 give the same evidence.
+    t = regular(5, 60)
+    xyz = np.tile([0.0, 0.0, 1.0], (t.size, 1))
+    xyz[100:105] = 0.0
+    window = (T0, T0 + 60_000)
+    q, _ = quality(rows(t, xyz), window=window)
+    q_si, _ = quality(rows(t, xyz * 9.80665, unit="m/s^2"), window=window)
+    pd.testing.assert_frame_equal(q.epochs, q_si.epochs)
+    assert total(q, "n_native_ambiguous_zero") == 5
+    assert total(q, "n_native_eligible") == total(q, "n_slots_occupied") == 295
+    kept = AccPreprocessConfig(exclude_ambiguous_zero=False)
+    q, _ = quality(rows(t, xyz), window=window, config=kept)
+    assert total(q, "n_native_eligible") == 300
+
+
+def test_missingness_states():
+    # One epoch each: complete, partial, all-zero, out of range, no row.
+    t = regular(5, 40)
+    xyz = np.tile([0.0, 0.2, 1.0], (t.size, 1))
+    xyz[100:150] = 0.0
+    xyz[150:, 0] = 40.0
+    df = rows(t, xyz).drop(index=[60, 61])
+    q, _ = quality(df, window=(T0, T0 + 50_000))
+    m = acc_missingness(q.epochs)
+    assert m["state"].astype(str).tolist() == [
+        "complete",
+        "partial",
+        "valid_not_eligible",
+        "invalid_only",
+        "no_samples",
+    ]
+    assert m["slot_occupancy"].tolist() == [1, 0.96, 0, 0, 0]
+    assert m["n_slots_empty"].tolist() == [0, 2, 50, 50, 50]
+    assert m["empty_onset"].tolist() == [False, False, True, False, False]
 
 
 def test_multi_source_state():
-    q, res, _ = quality(second_device(), tz_name="UTC", gap_carry="midpoint")
+    q, res = quality(second_device(), tz_name="UTC")
     ep = q.epochs
     full = ep["ms_multi_source"] == 10_000
     assert full.sum() >= 25  # most of the 300 s overlap
     inside = ep[full]
-    for col in ("native_expected_run_x1000", "native_expected_gap_x1000", *GRID):
+    for col in ("native_expected_run_x1000", "n_slots_occupied", "supported_pair_ms"):
         assert (inside[col] == 0).all(), col
     assert (inside["n_native_rows_multi_source"] > 0).all()
     assert (
         total(q, "n_invalid_multi_source")
         == (res.report["native"]["invalid_reason"]["multi_source"])
     )
-    assert (inside["n_grid_expected"] == 50).all()  # all missing
+    assert (inside["n_slots_expected"] == 50).all()  # all empty
     # Multi-source time is the union of [start_ms, end_ms + 1) of the events.
     ws = res.report["window_start_ms"]
     cover = np.zeros(res.report["window_end_ms"] - ws, bool)
@@ -771,14 +805,7 @@ def test_multi_source_state():
         if e["event_type"] == "multi_source_window":
             cover[e["start_ms"] - ws : e["end_ms"] - ws + 1] = True
     assert total(q, "ms_multi_source") == cover.sum()
-    # Silence beside it is split: the half next to multi-source time (50 and
-    # 49 ms at the two ends, 21 ms between events) is gap_rate_unknown with no
-    # expected count; the half next to a binned run is carried.
-    assert total(q, "ms_gap_rate_unknown") == 120
-    assert total(q, "ms_gap_carried") == 100
-    assert total(q, "native_expected_gap_x1000") == 100 * 5
-    # No carry: all 220 ms of silence is rate-unknown.
-    q, _, _ = quality(second_device(), tz_name="UTC")
+    # The 220 ms of silence beside it is rate-unknown.
     assert total(q, "ms_gap_rate_unknown") == 220
 
 
@@ -803,7 +830,7 @@ def _reason_records():
 def test_invalid_reason_counts():
     seen = set()
     for df in _reason_records():
-        q, res, _ = quality(df)  # check(): sums equal the report
+        q, res = quality(df)  # check(): sums equal the report
         counts = res.report["native"]["invalid_reason"]
         seen |= {r for r, n in counts.items() if n}
         assert total(q, "n_native_batch") == res.report["batch"]["n_ms"]
@@ -812,93 +839,42 @@ def test_invalid_reason_counts():
     # An epoch of out-of-range values: valid completeness 0, recording 1.
     df = rows(regular(5, 60))
     df.loc[100:149, "x"] = 40.0  # 20-30 s
-    q, _, _ = quality(df, window=(T0, T0 + 60_000))
+    q, _ = quality(df, window=(T0, T0 + 60_000))
     e = q.epochs.iloc[2]
-    x = (e["native_expected_run_x1000"] + e["native_expected_gap_x1000"]) / 1000
+    x = e["native_expected_run_x1000"] / 1000
     assert e["n_native_valid_binned"] / x == 0
-    assert (e["n_native_rows_run_binned"] + e["n_native_rows_gap_carried"]) / x == 1
+    assert e["n_native_rows_run_binned"] / x == 1
 
 
 def test_mismatched_inputs_refused():
     res = preprocess(rows(regular(5, 60)))
     other = preprocess(rows(regular(5, 60, T0 + 1_000)))
-    grid = grid_5hz(res.native, res.segments)
-    other_grid = grid_5hz(other.native, other.segments)
     swaps = [
-        (dataclasses.replace(res, native=other.native), grid),
-        (dataclasses.replace(res, runs=preprocess(rows(regular(10, 60))).runs), grid),
-        (dataclasses.replace(res, report=other.report | {"native": {"n_ms": 1}}), grid),
-        (res, other_grid),
-        (res, grid.iloc[:-1]),
+        dataclasses.replace(res, native=other.native),
+        dataclasses.replace(res, runs=preprocess(rows(regular(10, 60))).runs),
+        dataclasses.replace(res, report=other.report | {"native": {"n_ms": 1}}),
     ]
     # The report of a same-length record with another invalid reason, and a
     # run rate that disagrees with its segments.
     out_of_range = rows(regular(5, 60))
     out_of_range.loc[100, "x"] = 40.0
-    swaps.append(
-        (dataclasses.replace(res, report=preprocess(out_of_range).report), grid)
-    )
+    swaps.append(dataclasses.replace(res, report=preprocess(out_of_range).report))
     runs = res.runs.assign(rate_nominal_hz=res.runs["rate_nominal_hz"] * 2)
-    swaps.append((dataclasses.replace(res, runs=runs), grid))
+    swaps.append(dataclasses.replace(res, runs=runs))
     runs = res.runs.assign(n_observed=res.runs["n_observed"] + 1)  # timeline rows
-    swaps.append((dataclasses.replace(res, runs=runs), grid))
-    # Forged counts that keep the run id, a segment naming no run, and a
-    # stamped grid row outside every segment span.
+    swaps.append(dataclasses.replace(res, runs=runs))
+    # Forged counts that keep the run id, and a segment naming no run.
     for part, key in (("native", "n_ms"), ("segments", "n_segments")):
         report = copy.deepcopy(res.report)
         report[part][key] += 1
-        swaps.append((dataclasses.replace(res, report=report), grid))
+        swaps.append(dataclasses.replace(res, report=report))
     segments = res.segments.assign(rate_run_id=len(res.runs))
-    swaps.append((dataclasses.replace(res, segments=segments), grid))
-    extra = grid.iloc[[-1]].assign(timestamp_ms=grid["timestamp_ms"].iloc[-1] + 1_000)
-    swaps.append((res, pd.concat([grid, extra], ignore_index=True)))
-    for pre, g in swaps:
+    swaps.append(dataclasses.replace(res, segments=segments))
+    for pre in swaps:
         with pytest.raises(
             ValueError, match="belong together|match|one preprocess run"
         ):
-            quality_tables(pre, g)
-
-
-# ----------------------------------------------------- gap policy sensitivity
-def test_gap_policies_differ_only_in_silence():
-    # No carry moves carried silence (time and the rows in it) into
-    # gap_rate_unknown and changes nothing else; an assumed rate changes no
-    # table, only the derived measures and the footer.
-    cases = [(all_states_record(), None), (second_device(), None)]
-    cases += [_gap_case(c) for c in ("too_short_between", "irregular_between", "ends")]
-    carried = ["gap_carried", "gap_carried_uncertain", "gap_rate_unknown"]
-    moved = [f"{p}_{s}" for p in ("ms", "n_native_rows") for s in carried]
-    moved += ["native_expected_gap_x1000", "native_expected_uncertain"]
-    for df, window in cases:
-        res = preprocess(df, window=window)
-        grid = grid_5hz(res.native, res.segments)
-        mid = quality_tables(res, grid, tz_name="UTC", gap_carry="midpoint")
-        none = quality_tables(res, grid, tz_name="UTC")
-        assumed = quality_tables(
-            res,
-            grid,
-            tz_name="UTC",
-            expected_rate_hz=5,
-            expected_rate_provenance="assumed",
-        )
-        for a, b in ((mid.epochs, none.epochs), (mid.days, none.days)):
-            same = [c for c in a.columns if c not in moved]
-            pd.testing.assert_frame_equal(a[same], b[same], check_exact=True)
-            for prefix in ("ms", "n_native_rows"):
-                cols = [f"{prefix}_{s}" for s in carried]
-                assert (a[cols].sum(axis=1) == b[cols[-1]]).all()
-            uncertain = b["native_expected_uncertain"] - a["native_expected_uncertain"]
-            assert (uncertain <= 1e-9).all()
-        for x, y in ((mid.histograms, none.histograms), (mid.record, none.record)):
-            pd.testing.assert_frame_equal(x, y, check_exact=True)
-        for x, y in zip(
-            (none.epochs, none.days, none.histograms, none.record),
-            (assumed.epochs, assumed.days, assumed.histograms, assumed.record),
-            strict=True,
-        ):
-            pd.testing.assert_frame_equal(x, y, check_exact=True)
-        hashes = {q.report["quality_config_hash"] for q in (mid, none, assumed)}
-        assert len(hashes) == 3
+            quality_tables(pre)
 
 
 def _policy_fixture(name: str):
@@ -938,29 +914,27 @@ def _policy_fixture(name: str):
     )
 
 
-# Reference values of the three policies, not ranked (quality.md section 4):
-# P (no carry) native_completeness_rate_known and observed_rate_share; M
-# (midpoint) native_completeness_midpoint_carry and its share; A (assumed
-# 5 Hz) native_completeness_assumed. By hand (support = run +- 100 ms,
+# Reference values (quality.md section 4): native_completeness_rate_known and
+# observed_rate_share, then native_completeness_assumed under an assumed 5 Hz. By hand (support = run +- 100 ms,
 # clipped to W; measured rate 5 Hz):
 # A: Vb = 2 x 270 = 540; supports 59.7 s + 59.8 s, Xm = 597.5, P = 0.9038;
-#    share 119.5 s / 7,320 s = 0.0163; M = A = 540 / (7,320 x 5) = 0.0148.
+#    share 119.5 s / 7,320 s = 0.0163; A = 540 / (7,320 x 5) = 0.0148.
 # E1000: one run over W = 120.7 s, 600 / 603.5 = 0.9942. E1001: two runs,
 #    59.9 s + 60.0 s, 600 / 599.5 = 1.0008, share 119.9 / 120.701 = 0.9934.
-# G: 300 / (59.9 x 5) = 1.0017, share 59.9 / 60 = 0.9983; M = A = 300 / 300.
+# G: 300 / (59.9 x 5) = 1.0017, share 59.9 / 60 = 0.9983; A = 300 / 300.
 # H: 450 / ((39.9 + 50.0) x 5) = 1.0011, share 89.9 / 120 = 0.7492;
-#    M = A = 450 / 600 = 0.75.
+#    A = 450 / 600 = 0.75.
 POLICY_VALUES = {
-    "A": (0.9038, 0.0163, 0.0148, 1.0, 0.0148),
-    "B": (0.9038, 0.0163, 0.0290, 0.5082, 0.0148),
-    "C": (0.9038, 0.0163, 0.0293, 0.5040, 0.0213),
-    "D": (0.9030, 0.0131, 0.0118, 1.0, 0.0118),
-    "E1000": (0.9942, 1.0, 0.9942, 1.0, 0.9942),
-    "E1001": (1.0008, 0.9934, 0.9942, 1.0, 0.9942),
-    "F": (1.0004, 0.0164, 0.0164, 1.0, 0.0328),
-    "G": (1.0017, 0.9983, 1.0, 1.0, 1.0),
-    "H": (1.0011, 0.7492, 0.75, 1.0, 0.75),
-    "I": (1.0008, 0.9991, 0.99, 1.0, 0.99),
+    "A": (0.9038, 0.0163, 0.0148),
+    "B": (0.9038, 0.0163, 0.0148),
+    "C": (0.9038, 0.0163, 0.0213),
+    "D": (0.9030, 0.0131, 0.0118),
+    "E1000": (0.9942, 1.0, 0.9942),
+    "E1001": (1.0008, 0.9934, 0.9942),
+    "F": (1.0004, 0.0164, 0.0328),
+    "G": (1.0017, 0.9983, 1.0),
+    "H": (1.0011, 0.7492, 0.75),
+    "I": (1.0008, 0.9991, 0.99),
 }
 
 
@@ -972,23 +946,19 @@ def test_rate_policy_fixtures(name):
         policy: measures(quality(df, window=window, **kwargs)[0])
         for policy, kwargs in (
             ("P", {}),
-            ("M", {"gap_carry": "midpoint"}),
             ("A", assumed),
         )
     }
     got = (
         m["P"]["native_completeness_rate_known"],
         m["P"]["observed_rate_share"],
-        m["M"]["native_completeness_midpoint_carry"],
-        m["M"]["rate_known_share_midpoint_carry"],
         m["A"]["native_completeness_assumed"],
     )
     assert got == pytest.approx(POLICY_VALUES[name], abs=5e-5)
     # What does not depend on the policy.
-    for key in ("canonical_coverage", "ms_silence", "native_completeness_rate_known"):
-        assert m["P"][key] == m["M"][key] == m["A"][key], key
+    for key in ("slot_occupancy", "ms_silence", "native_completeness_rate_known"):
+        assert m["P"][key] == m["A"][key], key
     assert m["P"]["rate_known_share"] == m["A"]["rate_known_share"]
-    assert np.isnan(m["P"]["native_completeness_midpoint_carry"])
     assert np.isnan(m["P"]["native_completeness_assumed"])
     if name == "I":  # the bin hides a slow clock; the observed rate does not
         assert m["P"]["native_completeness_rate_bin"] == pytest.approx(0.9908, abs=5e-5)
@@ -1003,15 +973,15 @@ def test_footer_gap_line_and_same_ms_conflict():
     extra = rows(df["timestamp_ms"].iloc[[10, 20, 30]])
     extra["x"] = 0.05  # distinct values at three shared milliseconds
     df = pd.concat([df, extra], ignore_index=True)
-    q, res, _ = quality(df)
+    q, res = quality(df)
     assert (q.report["max_gap_ms"], q.report["max_gap_ms_is_default"]) == (1_000, True)
     assert q.report["n_native_same_ms_conflict"] == 3
     assert q.report["same_ms_conflict_share"] == 3 / len(res.native)
     assert q.epochs["n_invalid_source_ambiguous"].sum() == 3
-    q, _, _ = quality(df, config=AccPreprocessConfig(max_gap_ms=2_000))
+    q, _ = quality(df, config=AccPreprocessConfig(max_gap_ms=2_000))
     assert (q.report["max_gap_ms"], q.report["max_gap_ms_is_default"]) == (2_000, False)
     # No native row in the window: the share is undefined, never 0.
-    q, _, _ = quality(df, window=(T0 + 120_000, T0 + 180_000))
+    q, _ = quality(df, window=(T0 + 120_000, T0 + 180_000))
     assert q.report["n_native_same_ms_conflict"] == 0
     assert q.report["same_ms_conflict_share"] is None
 
@@ -1025,7 +995,7 @@ def _orientations(offset_x=0.02, scale=1 / 1.01, noise=0.001):
 
 
 def test_calibration():
-    q, _, _ = quality(_orientations())
+    q, _ = quality(_orientations())
     r = q.record.iloc[0]
     assert r["cal_n_still_blocks"] == 12 and bool(r["cal_sphere_covered"])
     assert r["cal_offset_x_mg"] == pytest.approx(20, abs=1)
@@ -1038,7 +1008,7 @@ def test_calibration():
     rng = np.random.default_rng(6)
     positive = np.repeat(np.eye(3), 100, axis=0) / 1.01 + rng.normal(0, 0.001, (300, 3))
     for xyz in (None, positive):
-        flat, _, _ = quality(rows(regular(5, 60), xyz))
+        flat, _ = quality(rows(regular(5, 60), xyz))
         r = flat.record.iloc[0]
         covered = r["cal_sphere_covered"]
         assert r["cal_n_still_blocks"] == 12 and pd.notna(covered) and not covered
@@ -1046,13 +1016,13 @@ def test_calibration():
 
     # Covered, but fewer than UNIT_MIN_STILL_BLOCKS still blocks: no fit.
     six = np.repeat(np.r_[np.eye(3), -np.eye(3)], 25, axis=0) / 1.01
-    few, _, _ = quality(rows(regular(5, 30), six + rng.normal(0, 0.001, (150, 3))))
+    few, _ = quality(rows(regular(5, 30), six + rng.normal(0, 0.001, (150, 3))))
     r = few.record.iloc[0]
     assert r["cal_n_still_blocks"] == 6 < UNIT_MIN_STILL_BLOCKS
     assert bool(r["cal_sphere_covered"]) and np.isnan(r["cal_gain"])
 
     noisy = np.random.default_rng(3).normal(0, 0.5, (300, 3)) + [0, 0, 1]
-    moving, _, _ = quality(rows(regular(5, 60), noisy))
+    moving, _ = quality(rows(regular(5, 60), noisy))
     r = moving.record.iloc[0]
     assert r["cal_n_full_blocks"] == 12 and r["cal_n_still_blocks"] == 0
     assert np.isnan(r["cal_vm_error_median_mg"])
@@ -1081,7 +1051,7 @@ def test_calibration_slow_rotation_bias():
         ("rotating", np.concatenate([static, *turns])),
     ):
         xyz = xyz + rng.normal(0, 0.001, xyz.shape)
-        q, _, _ = quality(rows(regular(5, len(xyz) / 5), xyz))
+        q, _ = quality(rows(regular(5, len(xyz) / 5), xyz))
         out[name] = q.record.iloc[0]
     assert out["static"]["cal_n_still_blocks"] == 60
     assert out["rotating"]["cal_n_still_blocks"] == 90
@@ -1104,6 +1074,7 @@ def test_quality_schemas():
         "n_native_eligible_binned",
         "n_native_eligible_uncertain",
         "n_native_eligible",
+        "n_eligible_cut_slot",
         "feature_eligible_completeness_rate_known",
         "feature_eligible_completeness_rate_bin",
         "feature_eligible_completeness_verified",
@@ -1124,15 +1095,15 @@ def test_quality_schemas():
         "native_completeness_rate_known",
         "native_completeness_verified",
         "native_completeness_assumed",
-        "canonical_coverage",
+        "slot_occupancy",
         "rate_known_share",
         "ms_rate_unknown",
-        "ms_grid_missing",
+        "supported_pair_share",
     ):
         assert name in derived, name
     # An exact zero is valid: no schema has an invalid reason or a
     # validity class for it.
-    for name in (*NAMES, "acc_native", "acc_runs", "acc_segments", "acc_grid_5hz"):
+    for name in (*NAMES, "acc_native", "acc_runs", "acc_segments"):
         text = json.dumps(load_schema(name))
         assert "zero_ambiguous" not in text and "ambiguous_value" not in text, name
 
@@ -1169,7 +1140,7 @@ def test_expected_rate_provenance():
     invalid = [f"n_invalid_{r}" for r in INVALID_REASONS]
     hashes = set()
     for kwargs, rate, provenance in cases:
-        q, _, _ = quality(df, window=window, meta=meta, **kwargs)
+        q, _ = quality(df, window=window, meta=meta, **kwargs)
         assert q.report["expected_rate_hz"] == rate
         assert q.report["expected_rate_provenance"] == provenance
         assert q.report["expected_rate_reference"] == kwargs.get(
@@ -1203,32 +1174,10 @@ def test_expected_rate_provenance():
     assert len(hashes) == len(cases)
 
 
-def test_declared_rate_reaches_grid_measures():
-    # A documented limitation (quality.md, Limitations): a 2 s burst at 5 Hz
-    # is too_short. With no metadata it has no rate; with a declared 5 Hz it
-    # takes that level-4 rate, which puts its slots on the grid and its time
-    # in uncertain rather than rate-unknown time. Measures 1-3 and the
-    # rate-known share do not change.
-    df, window = rows(regular(5, 2, T0 + 300_000)), (T0, T0 + 600_000)
-    got = {}
-    for meta in (None, {"declared_sampling_hz": 5.0}):
-        q, res, _ = quality(df, window=window, meta=meta)
-        source = res.runs["rate_source"].astype(str).tolist()
-        got[source[0]] = (measures(q), q.epochs.sum())
-    (none, e_none), (declared, e_declared) = got["none"], got["declared"]
-    assert (e_none["n_grid_unavailable"], e_declared["n_grid_unavailable"]) == (10, 0)
-    assert none["canonical_coverage"] == 0
-    assert declared["canonical_coverage"] == 10 / 3_000
-    assert (none["ms_rate_unknown"], declared["ms_rate_unknown"]) == (600_000, 598_000)
-    for key in ("native_completeness_rate_known", "rate_known_share"):
-        assert none[key] == declared[key] or np.isnan([none[key], declared[key]]).all()
-
-
 def test_quality_config_hash_covers_every_setting(monkeypatch):
     # Every quality setting and the quality code version enter the hash; the
     # preprocess code version is carried, not replaced.
     res = preprocess(rows(regular(5, 60)), window=(T0, T0 + 60_000))
-    grid = grid_5hz(res.native, res.segments)
     base = {
         "epoch_ms": 10_000,
         "tz_name": "UTC",
@@ -1236,7 +1185,6 @@ def test_quality_config_hash_covers_every_setting(monkeypatch):
         "expected_rate_hz": 5,
         "expected_rate_provenance": "verified_protocol",
         "expected_rate_reference": "protocol v1",
-        "gap_carry": "none",
     }
     variants = [
         {},
@@ -1247,18 +1195,17 @@ def test_quality_config_hash_covers_every_setting(monkeypatch):
         {"expected_rate_hz": 10},
         {"expected_rate_provenance": "verified_device"},
         {"expected_rate_reference": "protocol v2"},
-        {"gap_carry": "midpoint"},
     ]
     hashes = [
-        quality_tables(res, grid, **(base | v)).report["quality_config_hash"]
+        quality_tables(res, **(base | v)).report["quality_config_hash"]
         for v in variants
     ]
     assert len(set(hashes)) == len(variants)
-    q = quality_tables(res, grid, **base)
+    q = quality_tables(res, **base)
     assert q.report["code_version"] == res.report["code_version"]
     assert q.report["quality_code_version"] == QUALITY.QUALITY_CODE_VERSION
     monkeypatch.setattr(QUALITY, "QUALITY_CODE_VERSION", "accq-test")
-    later = quality_tables(res, grid, **base).report
+    later = quality_tables(res, **base).report
     assert later["quality_code_version"] == "accq-test"
     assert later["code_version"] == res.report["code_version"]
     assert later["quality_config_hash"] != q.report["quality_config_hash"]
@@ -1286,45 +1233,6 @@ def test_feature_eligible_measures():
     m = measures(quality(df, window=window, **verified, **ref)[0])
     assert m["feature_eligible_completeness_verified"] == 250 / 300
     assert np.isnan(m["feature_eligible_completeness_assumed"])
-
-
-# Columns the pinned reference digests do not cover.
-_NOT_IN_REFERENCE = (
-    "n_native_eligible_binned",
-    "n_native_eligible_uncertain",
-    "n_native_ambiguous_zero",
-)
-
-
-def _reference_digest(q) -> str:
-    """SHA-256 (16 hex) of the epoch, day and record tables as CSV, without
-    the columns the digests do not cover, floats rounded to 6 decimals."""
-    h = hashlib.sha256()
-    for table in (q.epochs, q.days, q.record):
-        part = table.drop(columns=[c for c in _NOT_IN_REFERENCE if c in table])
-        h.update(part.round(6).to_csv(index=False).encode())
-    return h.hexdigest()[:16]
-
-
-@pytest.mark.parametrize(
-    ("case", "digest"),
-    [
-        ("all_states", "258fda5e716dd6c8"),
-        ("too_short_between", "67eaee429783a168"),
-        ("irregular_between", "c6750972a96fd857"),
-        ("ends", "c81418ffa0e69fda"),
-    ],
-)
-def test_midpoint_reproduces_reference_digests(case, digest):
-    # Reference digests of the midpoint carry on these fixtures: the
-    # midpoint sensitivity reproduces them bit for bit in every column they
-    # cover.
-    if case == "all_states":
-        df, window = all_states_record(), (T0 - 60_000, T0 + 1_320_000 + 2 * HOUR)
-    else:
-        df, window = _gap_case(case)
-    q, _, _ = quality(df, window=window, tz_name="UTC", gap_carry="midpoint")
-    assert _reference_digest(q) == digest
 
 
 # ------------------------------------------------------------------- days
@@ -1398,15 +1306,15 @@ def test_day_rule_dst(case):
     # 10 s at 5 Hz an hour into each day; the window is exactly the days.
     t = np.concatenate([regular(5, 10, int(b) + HOUR) for b in bounds[:-1]])
     window = (int(bounds[0]), int(bounds[-1]))
-    q, _, _ = quality(rows(t), window=window, tz_name=tz, day_boundary_local=boundary)
+    q, _ = quality(rows(t), window=window, tz_name=tz, day_boundary_local=boundary)
     days = q.days
     assert days["day_start_utc_ms"].tolist() == bounds[:-1].tolist()
     assert days["day_end_utc_ms"].tolist() == bounds[1:].tolist()
     length = np.diff(bounds)
-    # Real day length: epochs (8,280 for 23 h, 9,000 for 25 h), slots, states.
+    # Real day length: epochs (8,280 for 23 h, 9,000 for 25 h), bins, states.
     day_of_epoch = np.searchsorted(bounds, q.epochs["epoch_start_ms"], "right") - 1
     assert np.bincount(day_of_epoch).tolist() == (length // 10_000).tolist()
-    assert days["n_grid_expected"].tolist() == (length // 200).tolist()
+    assert days["n_slots_expected"].tolist() == (length // 200).tolist()
     assert days[STATES].sum(axis=1).tolist() == length.tolist()
 
 
@@ -1437,7 +1345,7 @@ def test_days_exact_at_minute_divisor_epochs(case, epoch_ms):
     inner = starts[(starts > ws) & (starts < we)]
     assert inner.size >= 2
     t = np.concatenate([regular(5, 10, int(s) - 5_000) for s in inner])
-    q, _, _ = quality(
+    q, _ = quality(
         rows(t),
         window=(ws, we),
         tz_name=tz,
@@ -1469,9 +1377,8 @@ def test_day_start_off_epoch_grid_raises(tz, epoch_ms):
     # two days: refused with the remedy, never computed.
     ws = ms("2024-03-09T12:00")
     res = preprocess(rows(regular(5, 10, ws)), window=(ws, ws + 7 * 24 * HOUR))
-    grid = grid_5hz(res.native, res.segments)
     with pytest.raises(ValueError, match="epoch grid.*divides 60,000"):
-        quality_tables(res, grid, tz_name=tz, epoch_ms=epoch_ms)
+        quality_tables(res, tz_name=tz, epoch_ms=epoch_ms)
 
 
 def test_off_grid_start_outside_window_is_allowed():
@@ -1486,7 +1393,7 @@ def test_off_grid_start_outside_window_is_allowed():
         (("2024-10-04T16:00", "2024-10-05T15:30"), 3_600_000, "2024-10-04T15:45"),
     ):
         ws, we = ms(a), ms(b)
-        q, _, _ = quality(
+        q, _ = quality(
             rows(regular(5, 10, ws)),
             window=(ws, we),
             tz_name="Australia/Lord_Howe",
@@ -1501,9 +1408,8 @@ def test_whole_skipped_day_raises():
     # Apia skipped 2011-12-30: with a 00:00 boundary that day has zero length.
     t = regular(5, 10, ms("2011-12-30T09:00"))
     res = preprocess(rows(t), window=(ms("2011-12-29T12:00"), ms("2011-12-31T12:00")))
-    grid = grid_5hz(res.native, res.segments)
     with pytest.raises(ValueError, match="zero length"):
-        quality_tables(res, grid, tz_name="Pacific/Apia", day_boundary_local="00:00")
+        quality_tables(res, tz_name="Pacific/Apia", day_boundary_local="00:00")
 
 
 # Reference rule-A days, given as literals rather than computed by the code
@@ -1543,7 +1449,6 @@ def test_day_starts_match_reference_values(tz, boundary, first, hours):
 
 def test_arguments_refused():
     res = preprocess(rows(regular(5, 60)))
-    grid = grid_5hz(res.native, res.segments)
     assumed = {"expected_rate_provenance": "assumed"}
     ref = {"expected_rate_reference": "protocol v1"}
     # Each case has one defect, so its own check must raise it.
@@ -1578,34 +1483,31 @@ def test_arguments_refused():
             },
             "non-empty string",
         ),
-        ({"gap_carry": "carry"}, "gap_carry must be"),
-        ({"gap_carry": None}, "gap_carry must be"),
     ]
     for kwargs, message in bad:
         with pytest.raises(ValueError, match=message):
-            quality_tables(res, grid, **kwargs)
+            quality_tables(res, **kwargs)
     with pytest.raises(TypeError):
-        quality_tables(res, grid, tz_name=5)
+        quality_tables(res, tz_name=5)
+    with pytest.raises(TypeError, match="gap_carry"):  # retired
+        quality_tables(res, gap_carry="none")
     # Order (docstring): arguments before the run checks, the zone after.
     other = preprocess(rows(regular(5, 60, T0 + 1_000)))
-    other_grid = grid_5hz(other.native, other.segments)
+    mixed = dataclasses.replace(res, segments=other.segments)
     for kwargs, message in bad:
-        expected = "run_id differs" if "tz_name" in kwargs else message
+        expected = "one preprocess run" if "tz_name" in kwargs else message
         with pytest.raises(ValueError, match=expected):
-            quality_tables(res, other_grid, **kwargs)
+            quality_tables(mixed, **kwargs)
     # Lord Howe days start on the half hour in winter (+10:30): a day start
     # inside the window is not on a 1 h epoch grid.
     june = preprocess(
         rows(regular(5, 60, ms("2024-06-01T00:00"))),
         window=(ms("2024-06-01T00:00"), ms("2024-06-02T00:00")),
     )
-    june_grid = grid_5hz(june.native, june.segments)
     with pytest.raises(ValueError, match="epoch grid"):
-        quality_tables(
-            june, june_grid, tz_name="Australia/Lord_Howe", epoch_ms=3_600_000
-        )
+        quality_tables(june, tz_name="Australia/Lord_Howe", epoch_ms=3_600_000)
     # No zone: no day rows, daily status deferred, histograms with no day.
-    q, _, _ = quality(rows(regular(5, 60)), tz_name=None)
+    q, _ = quality(rows(regular(5, 60)), tz_name=None)
     assert q.days.empty and q.report["daily_status"] == "deferred_unknown_timezone"
     assert q.histograms["day_start_utc_ms"].isna().all()
 
@@ -1617,18 +1519,17 @@ def test_window_edges():
     ws, we = ms("2023-11-14T15:00"), ms("2023-11-16T09:00")
     day = [ms("2023-11-14T09:00"), ms("2023-11-15T09:00"), we]
     t = regular(5, 60, ws + HOUR)
-    q, _, _ = quality(rows(t), window=(ws, we), tz_name="America/New_York")
+    q, _ = quality(rows(t), window=(ws, we), tz_name="America/New_York")
     days = q.days
     assert days["day_start_utc_ms"].tolist() == day[:2]
     assert days["day_end_utc_ms"].tolist() == day[1:]
     in_window = [day[1] - ws, 24 * HOUR]
     assert days[STATES].sum(axis=1).tolist() == in_window
-    assert days["n_grid_expected"].tolist() == [x // 200 for x in in_window]
+    assert days["n_slots_expected"].tolist() == [x // 200 for x in in_window]
     # Inferred window [first, last + 1): it clips the run's half-cells, so
-    # completeness reads under 1 sample high; the first sample (50 ms past a
-    # slot) wins a slot before the window.
+    # completeness reads under 1 sample high.
     t = regular(5, 60, T0 + 50)
-    q, res, _ = quality(rows(t))
+    q, res = quality(rows(t))
     assert res.report["window_source"] == "inferred"
     assert (res.report["window_start_ms"], res.report["window_end_ms"]) == (
         t[0],
@@ -1636,7 +1537,6 @@ def test_window_edges():
     )
     shortfall = expected(q) - total(q, "n_native_valid_binned")
     assert -1 < shortfall < 0
-    assert q.record["n_grid_rows_outside_window"].iloc[0] == 1
 
 
 def test_histograms():
@@ -1651,8 +1551,8 @@ def test_histograms():
     b = regular(5, 20, int(a[-1]) + 1023)
     c = regular(5, 20, int(b[-1]) + 1022)
     df = rows(np.r_[a, b, c])
-    by_day, _, _ = quality(df, tz_name="UTC")
-    record, res, _ = quality(df)
+    by_day, _ = quality(df, tz_name="UTC")
+    record, res = quality(df)
     gaps = record.histograms.query("histogram == 'segment_gap_ms'")
     assert gaps["bin"].tolist() == [k - 1, k] and gaps["n"].tolist() == [1, 1]
     intervals = record.histograms.query("histogram == 'valid_interval_ms'")
@@ -1674,7 +1574,7 @@ def test_day_attribution_and_longest():
     y = regular(5, 20, d2 - 20_300)
     z = regular(5, 20, d2 + 1_000)
     window = (d1 - 60_000, int(z[-1]) + 1)
-    q, _, _ = quality(rows(np.r_[x, y, z]), window=window, tz_name="UTC")
+    q, _ = quality(rows(np.r_[x, y, z]), window=window, tz_name="UTC")
     days = q.days
     assert days["day_start_utc_ms"].tolist() == [d1 - 86_400_000, d1, d2]
     # An interval goes to the day of its later row; a gap to the day its
@@ -1687,7 +1587,7 @@ def test_day_attribution_and_longest():
     silence = int(y[0] - x[-1])
     assert days["longest_no_valid_ms"].tolist() == [49_900, silence, 1_000]
     assert q.record["longest_no_valid_ms"].iloc[0] == silence
-    q, _, _ = quality(rows(np.r_[x, y, z]), window=window)  # deferred: unclipped
+    q, _ = quality(rows(np.r_[x, y, z]), window=window)  # deferred: unclipped
     assert q.record["longest_no_valid_ms"].iloc[0] == silence
 
 
@@ -1714,38 +1614,34 @@ def test_chunk_invariance(monkeypatch):
     ]
     for df, kwargs, block_ms in cases:
         res = preprocess(df)
-        grid = grid_5hz(res.native, res.segments)
         with monkeypatch.context() as m:
             m.setattr(SAMPLING, "UNIT_BLOCK_MS", block_ms)
             m.setattr(QUALITY, "UNIT_BLOCK_MS", block_ms)
-            whole = quality_tables(res, grid, **kwargs)
+            whole = quality_tables(res, **kwargs)
             m.setattr(QUALITY, "CHUNK_ROWS", 7)
             m.setattr(QUALITY, "CHUNK_EPOCHS", 2)
-            chunked = quality_tables(res, grid, **kwargs)
+            chunked = quality_tables(res, **kwargs)
         _assert_same(whole, chunked)
 
 
 def test_file_mode_equals_memory_mode(tmp_path):
     res = preprocess(all_states_record())
-    grid = grid_5hz(res.native, res.segments)
     paths = {}
     for key, table, schema in (
         ("native", res.native, "acc_native"),
         ("runs", res.runs, "acc_runs"),
         ("segments", res.segments, "acc_segments"),
-        ("grid", grid, "acc_grid_5hz"),
     ):
         paths[key] = tmp_path / f"{key}.parquet"
         write_table(table, paths[key], schema, res.report)
-    pre, file_grid = read_preprocess_outputs(
+    pre = read_preprocess_outputs(
         paths,
         native_columns=QUALITY.NATIVE_COLUMNS,
-        grid_columns=QUALITY.GRID_COLUMNS,
     )
     assert list(pre.native.columns) == list(QUALITY.NATIVE_COLUMNS)
     _assert_same(
-        quality_tables(res, grid, tz_name="UTC"),
-        quality_tables(pre, file_grid, tz_name="UTC"),
+        quality_tables(res, tz_name="UTC"),
+        quality_tables(pre, tz_name="UTC"),
     )
 
 
@@ -1754,7 +1650,7 @@ _MEMORY_CODE = textwrap.dedent(
     """
     import importlib, json, sys, tracemalloc
     import numpy as np, pandas as pd
-    from cortex2_engine.accelerometer import grid_5hz, preprocess, quality_tables
+    from cortex2_engine.accelerometer import preprocess, quality_tables
 
     quality = importlib.import_module("cortex2_engine.accelerometer.quality")
     quality.CHUNK_ROWS = 1 << 14
@@ -1773,10 +1669,9 @@ _MEMORY_CODE = textwrap.dedent(
     df = pd.DataFrame({"timestamp_ms": t.astype(np.int64), "x": xyz[:, 0],
                        "y": xyz[:, 1], "z": xyz[:, 2], "unit": "g"})
     res = preprocess(df, window=window)
-    grid = grid_5hz(res.native, res.segments)
     del df, xyz, t
     tracemalloc.start()
-    q = quality_tables(res, grid, tz_name="America/New_York")
+    q = quality_tables(res, tz_name="America/New_York")
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     print(json.dumps([len(res.native), len(q.epochs), peak]))

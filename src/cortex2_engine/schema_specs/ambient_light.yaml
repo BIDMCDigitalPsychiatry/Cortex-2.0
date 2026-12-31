@@ -1,0 +1,43 @@
+name: ambient_light
+version: '1.0'
+
+description: >
+  One reading of a phone's ambient light sensor. Values are kept as the source
+  gave them. Whether a reading is valid, repeated, conflicting or eligible is
+  decided later and is never stored here.
+
+required:
+  study_id: string
+  timestamp_ms: int64
+  timestamp_utc: datetime_utc
+  lux: float64
+  source_platform: string
+  source_stream: string
+  source_participant_id: string
+
+# These columns must exist, but a value may be missing. A reading whose lux
+# could not be decoded is counted later; it does not stop the run.
+nullable:
+  - lux
+
+optional:
+  participant_id: string
+  episode_id: string
+  device_id: string
+  source_file: string
+  source_record_id: string
+
+  # CIE 1931 color point.
+  chromaticity_x: float64
+  chromaticity_y: float64
+
+  # Where the sensor sits on the device, as coded by the source.
+  sensor_placement: string
+
+  # How each source value was read: decoded, missing, malformed, non_finite,
+  # other_unit (the export names a unit that is not lux).
+  lux_decoding: string
+  chromaticity_decoding: string
+
+# There is deliberately no lower limit on lux: a negative reading is counted
+# as invalid during preprocessing instead of stopping the run.

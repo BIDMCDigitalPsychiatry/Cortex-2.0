@@ -1,4 +1,4 @@
-# Accelerometer study measures: the registry extension of the unified 5 Hz
+# Accelerometer study measures: the registry extension of the accelerometer
 # workflow (cortex2_engine.accelerometer.study). Kept apart from features.yaml
 # so the shared registry stays unchanged; same entry layout. Ids and units are
 # checked against the code by tests/test_accelerometer_study.py.
@@ -99,29 +99,32 @@ features:
     - n_short_pairs
     - availability
     - reason
-  acc_mad_uniform_5hz:
+  acc_mad_native_5hz:
     display_name: MAD
     category: physical_activity
     source_stream: accelerometer
     engine: cortex2
     unit: mg
-    native: false
+    native: true
     personalized: false
-    measure_id: mad_uniform_5hz
+    measure_id: mad_native_5hz
     reporting_default: true
-    role: secondary
-    definition: Mean amplitude deviation of the vector magnitude on the uniform 5 Hz grid.
-    formula: 1000 * mean(|r - mean(r)|) within the epoch, in mg
-    inputs: supported 5 Hz grid slots
+    role: primary
+    definition: Mean amplitude deviation of the vector magnitude over every eligible native
+      row of the epoch. No row is interpolated, moved or dropped.
+    formula: 1000 * mean(|r - mean(r)|) in mg
+    inputs: eligible native rows
     resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
       windows as equal-epoch means
-    denominator: grid slots (n_used)
+    denominator: native rows (n_used)
     missing_values: NaN with a reason when the epoch has no usable input; a window without
       an available epoch is missing with a reason. A measured zero stays zero.
     eligibility: None applied to the value. Named rule sets are applied afterwards from saved
       summaries (eligibility_epoch, eligibility_<resolution>).
-    stage: features.mad_uniform_5hz
-    limitations: Defined within a whole epoch; never prorated to part of one.
+    stage: features.mad_native_5hz
+    limitations: Weighs readings, not time, so uneven sampling shifts it. Defined within
+      a whole epoch; never prorated. Unavailable outside the 5 Hz rate band
+      (rate_not_supported). Its occupancy rule is a candidate, not validated.
     columns:
     - value
     - n_used
@@ -191,96 +194,6 @@ features:
     - n_short_pairs
     - availability
     - reason
-  acc_enmo_uniform_5hz:
-    display_name: Uniform ENMO
-    category: physical_activity
-    source_stream: accelerometer
-    engine: cortex2
-    unit: mg
-    native: false
-    personalized: false
-    measure_id: enmo_uniform_5hz
-    reporting_default: false
-    role: sensitivity
-    definition: ENMO on supported grid slots.
-    formula: 1000 * mean(max(r - 1, 0)) in mg
-    inputs: supported 5 Hz grid slots
-    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
-      windows as equal-epoch means
-    denominator: grid slots (n_used)
-    missing_values: NaN with a reason when the epoch has no usable input; a window without
-      an available epoch is missing with a reason. A measured zero stays zero.
-    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
-      summaries (eligibility_epoch, eligibility_<resolution>).
-    stage: features.enmo_uniform_5hz
-    limitations: Sensitivity variant of enmo_native_5hz.
-    columns:
-    - value
-    - n_used
-    - pair_ms
-    - n_short_pairs
-    - availability
-    - reason
-  acc_hpfvm_uniform_5hz:
-    display_name: HPFVM
-    category: physical_activity
-    source_stream: accelerometer
-    engine: cortex2
-    unit: mg
-    native: false
-    personalized: false
-    measure_id: hpfvm_uniform_5hz
-    reporting_default: false
-    role: primary
-    definition: High-pass filtered vector magnitude on the grid.
-    formula: see docs/accelerometer/intensity.md
-    inputs: supported 5 Hz grid slots
-    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
-      windows as equal-epoch means
-    denominator: grid slots (n_used)
-    missing_values: NaN with a reason when the epoch has no usable input; a window without
-      an available epoch is missing with a reason. A measured zero stays zero.
-    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
-      summaries (eligibility_epoch, eligibility_<resolution>).
-    stage: features.hpfvm_uniform_5hz
-    limitations: Filter edges are excluded and counted.
-    columns:
-    - value
-    - n_used
-    - pair_ms
-    - n_short_pairs
-    - availability
-    - reason
-  acc_sma_dynamic_uniform_5hz:
-    display_name: Dynamic SMA
-    category: physical_activity
-    source_stream: accelerometer
-    engine: cortex2
-    unit: mg
-    native: false
-    personalized: false
-    measure_id: sma_dynamic_uniform_5hz
-    reporting_default: false
-    role: primary
-    definition: Signal magnitude area of the dynamic component on the grid.
-    formula: see docs/accelerometer/intensity.md
-    inputs: supported 5 Hz grid slots
-    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
-      windows as equal-epoch means
-    denominator: grid slots (n_used)
-    missing_values: NaN with a reason when the epoch has no usable input; a window without
-      an available epoch is missing with a reason. A measured zero stays zero.
-    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
-      summaries (eligibility_epoch, eligibility_<resolution>).
-    stage: features.sma_dynamic_uniform_5hz
-    limitations: Filter edges are excluded and counted.
-    columns:
-    - value
-    - n_used
-    - pair_ms
-    - n_short_pairs
-    - availability
-    - reason
   acc_jerk_all_pairs_native_5hz:
     display_name: All-pair Jerk
     category: physical_activity
@@ -304,66 +217,6 @@ features:
       summaries (eligibility_epoch, eligibility_<resolution>).
     stage: features.jerk_all_pairs_native_5hz
     limitations: Sensitivity variant of jerk_native_5hz.
-    columns:
-    - value
-    - n_used
-    - pair_ms
-    - n_short_pairs
-    - availability
-    - reason
-  acc_mad_native_5hz:
-    display_name: Native MAD
-    category: physical_activity
-    source_stream: accelerometer
-    engine: cortex2
-    unit: mg
-    native: true
-    personalized: false
-    measure_id: mad_native_5hz
-    reporting_default: false
-    role: sensitivity
-    definition: Mean amplitude deviation on eligible native rows.
-    formula: 1000 * mean(|r - mean(r)|) in mg
-    inputs: eligible native rows
-    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
-      windows as equal-epoch means
-    denominator: native rows (n_used)
-    missing_values: NaN with a reason when the epoch has no usable input; a window without
-      an available epoch is missing with a reason. A measured zero stays zero.
-    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
-      summaries (eligibility_epoch, eligibility_<resolution>).
-    stage: features.mad_native_5hz
-    limitations: Sensitivity variant of mad_uniform_5hz.
-    columns:
-    - value
-    - n_used
-    - pair_ms
-    - n_short_pairs
-    - availability
-    - reason
-  acc_sma_demeaned_uniform_5hz:
-    display_name: Demeaned SMA
-    category: physical_activity
-    source_stream: accelerometer
-    engine: cortex2
-    unit: mg
-    native: false
-    personalized: false
-    measure_id: sma_demeaned_uniform_5hz
-    reporting_default: false
-    role: sensitivity
-    definition: Signal magnitude area after removing each axis's epoch mean.
-    formula: see docs/accelerometer/intensity.md
-    inputs: supported 5 Hz grid slots
-    resolution: 10 s epoch; minute, five_minute, hour, day, elapsed_day, study and supplied
-      windows as equal-epoch means
-    denominator: grid slots (n_used)
-    missing_values: NaN with a reason when the epoch has no usable input; a window without
-      an available epoch is missing with a reason. A measured zero stays zero.
-    eligibility: None applied to the value. Named rule sets are applied afterwards from saved
-      summaries (eligibility_epoch, eligibility_<resolution>).
-    stage: features.sma_demeaned_uniform_5hz
-    limitations: Sensitivity variant of sma_dynamic_uniform_5hz.
     columns:
     - value
     - n_used

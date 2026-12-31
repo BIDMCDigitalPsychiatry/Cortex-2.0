@@ -1,0 +1,41 @@
+# Block policy of the Digital Clinic intensity study, on observed readings only.
+#
+# It repeats the study's per-day blocks and undeclared unit for the seven of its
+# twelve fields that rest on observed readings. The other five fields and the
+# study's all-twelve epoch masks needed interpolated or filtered samples and are
+# gone, so this profile does not reproduce the study's masked results. To
+# recompute those, use commit 555bce2 with digital_clinic_historical_v1.yaml;
+# see docs/accelerometer/migration.md. For new work use four_measure_v2.yaml.
+
+accelerometer:
+  profile: digital_clinic_historical
+  profile_version: "2"
+
+  measures:
+    - original_jerk
+    - jerk_lamp_native_5hz
+    - jerk_native_5hz
+    - vector_magnitude_native_5hz
+    - enmo_native_5hz
+    - jerk_all_pairs_native_5hz
+    - mad_native_5hz
+
+  ingestion:
+    # The study passed unit "unknown" and no device id. Without the id every file
+    # is a separate source, so days with several files differ at the file edges.
+    use_declared_columns: false
+
+  signal:
+    # Per UTC day: exact replays dropped, rows stably sorted, sub-day blocks of
+    # whole hours above 520,000 rows, a window inferred from each block.
+    block_policy: historical_utc_day
+    historical_max_block_rows: 520000
+
+  time:
+    day_start: "04:00"
+    study_dates: local_days
+    resolutions: [hour, day, study, window]
+
+  # No mask: the study's masks required retired fields, and a mask of the
+  # remaining fields would be another mask under a historical name.
+  eligibility: {}

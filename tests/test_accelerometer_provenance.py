@@ -13,7 +13,6 @@ import pytest
 
 from cortex2_engine.accelerometer import (
     AccPreprocessConfig,
-    grid_5hz,
     preprocess,
     quality_tables,
     read_preprocess_outputs,
@@ -35,7 +34,6 @@ SCHEMAS = {
     "native": "acc_native",
     "runs": "acc_runs",
     "segments": "acc_segments",
-    "grid": "acc_grid_5hz",
 }
 WIDE = (T0 - 60_000, int(T[-1]) + 60_001)
 
@@ -50,15 +48,10 @@ def rows(scale=1.0, noise=0.0, seed=0):
     return df
 
 
-def run(df, **kwargs):
-    res = preprocess(df, **kwargs)
-    return res, grid_5hz(res.native, res.segments)
-
-
-def write(folder, tag, res, grid, report=None):
+def write(folder, tag, res, report=None):
     paths = {}
     tables = {"native": res.native, "runs": res.runs, "segments": res.segments}
-    for key, table in {**tables, "grid": grid}.items():
+    for key, table in tables.items():
         paths[key] = folder / f"{tag}_{key}.parquet"
         write_table(table, paths[key], SCHEMAS[key], report or res.report)
     return paths
@@ -73,29 +66,29 @@ def unstamped(df):
 @pytest.fixture(scope="module")
 def pair():
     """Two runs with equal timestamps, row and segment counts, other values."""
-    a, ga = run(rows())
-    b, gb = run(rows(scale=1.1, noise=0.002))
-    assert len(a.native) == len(b.native) and len(ga) == len(gb)
+    a = preprocess(rows())
+    b = preprocess(rows(scale=1.1, noise=0.002))
+    assert len(a.native) == len(b.native)
     assert len(a.runs) == len(b.runs) and len(a.segments) == len(b.segments)
     assert a.report["config_hash"] == b.report["config_hash"]
     assert a.report["run_id"] != b.report["run_id"]
-    return a, ga, b, gb
+    return a, b
 
 
 @pytest.fixture(scope="module")
 def files(tmp_path_factory, pair):
-    a, ga, b, gb = pair
+    a, b = pair
     folder = tmp_path_factory.mktemp("runs")
-    return write(folder, "a", a, ga), write(folder, "b", b, gb)
+    return write(folder, "a", a), write(folder, "b", b)
 
 
 # ------------------------------------------------------------------ identity
 def test_run_id_deterministic_and_content_sensitive():
-    a, ga = run(rows())
+    a = preprocess(rows())
     again = preprocess(rows())
     assert again.report["run_id"] == a.report["run_id"]
     assert a.report["run_id"] == pp.run_identity(a.report)
-    for table in (a.native, a.runs, a.segments, ga):
+    for table in (a.native, a.runs, a.segments):
         assert table.attrs == {RUN_ID_ATTR: a.report["run_id"]}
     bumped = rows()
     bumped.loc[7, "x"] = np.nextafter(bumped.loc[7, "x"], 1.0)  # one ULP
@@ -229,7 +222,7 @@ def test_run_id_covers_code_version(monkeypatch):
 
 
 # --------------------------------------------------------------- memory mode
-_PARTS = ("native", "runs", "segments", "grid", "report")
+_PARTS = ("native", "runs", "segments", "report")
 
 
 @pytest.mark.parametrize(
@@ -238,7 +231,7 @@ _PARTS = ("native", "runs", "segments", "grid", "report")
     ids="+".join,
 )
 def test_memory_mode_equal_counts_other_run_refused(pair, swapped):
-    a, ga, b, gb = pair
+    a, b = pair
     take = {key: (b if key in swapped else a) for key in _PARTS}
     pre = dataclasses.replace(
         a,
@@ -248,68 +241,60 @@ def test_memory_mode_equal_counts_other_run_refused(pair, swapped):
         report=take["report"].report,
     )
     with pytest.raises(ValueError, match="run_id differs"):
-        quality_tables(pre, gb if "grid" in swapped else ga)
+        quality_tables(pre)
 
 
 def test_memory_mode_matching_sets_pass(pair):
-    a, ga, b, gb = pair
-    qa, qb = quality_tables(a, ga), quality_tables(b, gb)
+    a, b = pair
+    qa, qb = quality_tables(a), quality_tables(b)
     assert len(qa.epochs) == len(qb.epochs)
     assert qa.report["run_id"] != qb.report["run_id"]
 
 
 def test_memory_mode_window_and_config_swaps_refused():
-    a, ga = run(rows())
+    a = preprocess(rows())
     wide = preprocess(rows(), window=WIDE)
-    _, gc = run(rows(), config=AccPreprocessConfig(max_gap_ms=7_000))
-    for pre, grid in [(dataclasses.replace(a, report=wide.report), ga), (a, gc)]:
+    other = preprocess(rows(), config=AccPreprocessConfig(max_gap_ms=7_000))
+    for pre in (
+        dataclasses.replace(a, report=wide.report),
+        dataclasses.replace(a, segments=other.segments),
+    ):
         with pytest.raises(ValueError, match="run_id differs"):
-            quality_tables(pre, grid)
+            quality_tables(pre)
 
 
 def test_memory_mode_absent_or_edited_identity_refused(pair):
     # Absent metadata in memory mode is refused, never assumed to match.
-    a, ga, _, _ = pair
+    a, _ = pair
     with pytest.raises(ValueError, match="no run identity"):
-        quality_tables(a, pd.DataFrame({c: ga[c] for c in ga.columns}))
+        bare = pd.DataFrame({c: a.native[c] for c in a.native.columns})
+        quality_tables(dataclasses.replace(a, native=bare))
     with pytest.raises(ValueError, match="no run identity"):
-        quality_tables(dataclasses.replace(a, runs=unstamped(a.runs)), ga)
+        quality_tables(dataclasses.replace(a, runs=unstamped(a.runs)))
     no_id = {k: v for k, v in a.report.items() if k != "run_id"}
     edited = {**a.report, "window_end_ms": a.report["window_end_ms"] + 1_000}
     for report in (no_id, edited, {**a.report, "units": {}}):
         with pytest.raises(ValueError, match="does not match its fields"):
-            quality_tables(dataclasses.replace(a, report=report), ga)
-
-
-@pytest.mark.parametrize("which", ["native", "segments"])
-def test_grid_5hz_refuses_other_or_missing_run(pair, which):
-    a, _, b, _ = pair
-    other = {"native": b.native, "segments": b.segments}[which]
-    args = {"native": a.native, "segments": a.segments}
-    with pytest.raises(ValueError, match="run_id differs"):
-        grid_5hz(**{**args, which: other})
-    # An unstamped table is not adopted, even with another run's values.
-    with pytest.raises(ValueError, match="no run identity"):
-        grid_5hz(**{**args, which: unstamped(other)})
+            quality_tables(dataclasses.replace(a, report=report))
 
 
 # ----------------------------------------------------------------- writing
 def test_write_table_refuses_another_or_missing_run(tmp_path, pair):
-    a, ga, _, gb = pair
+    a, b = pair
     path = tmp_path / "g.parquet"
-    for grid, meta in [
-        (gb, a.report),  # stamped, other run
-        (ga, {"config_hash": a.report["config_hash"]}),  # stamped, no run id
-        (unstamped(gb), a.report),  # unstamped under a run's report
+    for table, meta in [
+        (b.native, a.report),  # stamped, other run
+        (a.native, {"config_hash": a.report["config_hash"]}),  # stamped, no run id
+        (unstamped(b.native), a.report),  # unstamped under a run's report
     ]:
         with pytest.raises(ValueError, match="from run"):
-            write_table(grid, path, "acc_grid_5hz", meta)
+            write_table(table, path, "acc_native", meta)
         assert not path.exists()
 
 
 def test_quality_tables_written_only_with_their_report(tmp_path, pair):
-    a, ga, b, gb = pair
-    qa, qb = quality_tables(a, ga, tz_name="UTC"), quality_tables(b, gb, tz_name="UTC")
+    a, b = pair
+    qa, qb = quality_tables(a, tz_name="UTC"), quality_tables(b, tz_name="UTC")
     names = {
         "epochs": "acc_quality_epoch",
         "days": "acc_quality_day",
@@ -347,83 +332,80 @@ def test_file_mode_equal_counts_other_run_refused(files, swapped):
 
 
 def test_file_mode_matching_set_equals_memory_mode(files, pair):
-    a, ga, _, _ = pair
-    pre, grid = read_preprocess_outputs(files[0])
-    for table in (pre.native, pre.runs, pre.segments, grid):
+    a, _ = pair
+    pre = read_preprocess_outputs(files[0])
+    for table in (pre.native, pre.runs, pre.segments):
         assert table.attrs == {RUN_ID_ATTR: a.report["run_id"]}
-    pd.testing.assert_frame_equal(
-        quality_tables(pre, grid).epochs, quality_tables(a, ga).epochs
-    )
+    pd.testing.assert_frame_equal(quality_tables(pre).epochs, quality_tables(a).epochs)
 
 
 def test_file_mode_window_and_config_swaps_refused(tmp_path, files):
-    wide, gw = run(rows(), window=WIDE)
-    other, go = run(rows(), config=AccPreprocessConfig(max_gap_ms=7_000))
-    for tag, res, grid, differs in [
-        ("w", wide, gw, "window_end_ms differs"),
-        ("c", other, go, "config_hash differs"),
+    wide = preprocess(rows(), window=WIDE)
+    other = preprocess(rows(), config=AccPreprocessConfig(max_gap_ms=7_000))
+    for tag, res, differs in [
+        ("w", wide, "window_end_ms differs"),
+        ("c", other, "config_hash differs"),
     ]:
-        paths = write(tmp_path, tag, res, grid)
+        paths = write(tmp_path, tag, res)
         with pytest.raises(ValueError, match=differs):
-            read_preprocess_outputs({**files[0], "grid": paths["grid"]})
+            read_preprocess_outputs({**files[0], "segments": paths["segments"]})
 
 
 def test_file_mode_absent_or_wrong_metadata_refused(tmp_path, files, pair):
-    _, ga, _, _ = pair
+    a, _ = pair
     paths = files[0]
     bare = tmp_path / "bare.parquet"
-    ga.to_parquet(bare)  # no cortex2.acc footer
+    a.native.to_parquet(bare)  # no cortex2.acc footer
     with pytest.raises(ValueError, match="no cortex2.acc footer"):
-        read_preprocess_outputs({**paths, "grid": bare})
+        read_preprocess_outputs({**paths, "native": bare})
     old = tmp_path / "old.parquet"  # a footer without run identity
-    write_table(unstamped(ga), old, "acc_grid_5hz", {"config_hash": "0" * 16})
+    write_table(unstamped(a.native), old, "acc_native", {"config_hash": "0" * 16})
     with pytest.raises(ValueError, match="no run identity"):
-        read_preprocess_outputs({**paths, "grid": old})
+        read_preprocess_outputs({**paths, "native": old})
     swapped = {**paths, "runs": paths["segments"], "segments": paths["runs"]}
     with pytest.raises(ValueError, match="holds table"):
         read_preprocess_outputs(swapped)
-    table = pq.read_table(paths["grid"])
+    table = pq.read_table(paths["native"])
     footer = json.loads(table.schema.metadata[METADATA_KEY])
     footer["schema_version"] = "0.9"
     meta = {**table.schema.metadata, METADATA_KEY: json.dumps(footer).encode()}
     stale = tmp_path / "stale.parquet"
     pq.write_table(table.replace_schema_metadata(meta), stale)
     with pytest.raises(ValueError, match="schema version"):
-        read_preprocess_outputs({**paths, "grid": stale})
+        read_preprocess_outputs({**paths, "native": stale})
 
 
 def test_file_mode_forged_footers_refused(tmp_path, pair):
-    # Four files that agree with each other but carry an edited window.
-    a, ga, _, _ = pair
+    # Three files that agree with each other but carry an edited window.
+    a, _ = pair
     forged = {**a.report, "window_end_ms": a.report["window_end_ms"] + 1_000}
-    pre, grid = read_preprocess_outputs(write(tmp_path, "f", a, ga, forged))
+    pre = read_preprocess_outputs(write(tmp_path, "f", a, forged))
     with pytest.raises(ValueError, match="does not match its fields"):
-        quality_tables(pre, grid)
+        quality_tables(pre)
 
 
 def test_stamp_read_back_from_files(tmp_path, files, pair):
     # read_table takes the stamp from the footer. pyarrow also keeps attrs in
     # its pandas metadata, so pd.read_parquet restores the stamp of a stamped
     # table; write_table makes the two agree.
-    a, ga, _, _ = pair
+    a, _ = pair
     stamp = {RUN_ID_ATTR: a.report["run_id"]}
     native, segments = (read_table(files[0][k]) for k in ("native", "segments"))
-    rebuilt = grid_5hz(native, segments)
-    pd.testing.assert_frame_equal(rebuilt, ga, check_exact=True)
-    assert rebuilt.attrs == stamp
-    assert pd.read_parquet(files[0]["grid"]).attrs == stamp
+    pd.testing.assert_frame_equal(native, a.native, check_exact=True)
+    assert native.attrs == segments.attrs == stamp
+    assert pd.read_parquet(files[0]["native"]).attrs == stamp
     # A table written unstamped reads back unstamped and is refused.
     path = tmp_path / "plain_segments.parquet"
     write_table(unstamped(a.segments), path, "acc_segments", {})
     assert read_table(path).attrs == pd.read_parquet(path).attrs == {}
     with pytest.raises(ValueError, match="no run identity"):
-        grid_5hz(native, read_table(path))
+        quality_tables(dataclasses.replace(a, segments=read_table(path)))
 
 
 # ------------------------------------------------- pandas attrs
 def test_pandas_attrs_behaviour_relied_on(pair):
     """Pins how pandas carries the stamp; the stamp is a label, not a content check."""
-    a, ga, b, _ = pair
+    a, b = pair
     native, stamp = a.native, a.native.attrs
     kept = [
         native.copy(),
@@ -446,4 +428,4 @@ def test_pandas_attrs_behaviour_relied_on(pair):
     # into this run's table pass. Only a run of preprocess vouches for content.
     mixed = native.assign(x_g=b.native["x_g"].to_numpy())
     assert mixed.attrs == stamp
-    quality_tables(dataclasses.replace(a, native=mixed), ga)
+    quality_tables(dataclasses.replace(a, native=mixed))
